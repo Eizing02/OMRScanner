@@ -20,11 +20,14 @@ export class PaperRearm {
 export const SCAN_QUEUE_LIMIT = 3;
 export type QueuedScan<T> = {
   id: string;
-  processed: Blob;
-  original: Blob;
+  files?: { processed: Blob; original: Blob };
+  frames?: {
+    processed: HTMLCanvasElement;
+    original: HTMLCanvasElement | Blob;
+  };
   template: T;
   paper: "single" | "a4";
-  state: "waiting" | "sending" | "failed";
+  state: "preparing" | "waiting" | "sending" | "failed";
   message?: string;
 };
 export function scanUploadForm(input: {

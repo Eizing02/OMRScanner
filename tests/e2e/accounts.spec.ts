@@ -419,7 +419,15 @@ test("continuous scanning keeps the camera live, retains failed images, retries 
 }) => {
   await fixtures(page, () => access());
   const { image, template } = await captureFixture();
+  const second = await captureFixture({}, "02075");
+  const third = await captureFixture({}, "02076");
   const submissions: { requestId: string; paper: string }[] = [];
+  const observedCodes: (string | null)[] = [];
+  let releaseResponse!: () => void;
+  const holdResponse = new Promise<void>((resolve) => {
+    releaseResponse = resolve;
+  });
+  page.on("close", releaseResponse);
   await page.route("**/api/scan-records**", async (route) => {
     if (route.request().method() !== "POST") {
       if (new URL(route.request().url()).searchParams.has("token"))
@@ -441,12 +449,29 @@ test("continuous scanning keeps the camera live, retains failed images, retries 
           error: { messageTh: "เครือข่ายขัดข้อง กดลองใหม่" },
         },
       });
+    const processed = form.get("processed") as File;
+    const { data, info } = await sharp(
+      Buffer.from(await processed.arrayBuffer()),
+    )
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const code = readOpticalMarks(
+      {
+        data: new Uint8ClampedArray(data),
+        width: info.width,
+        height: info.height,
+      },
+      template,
+    ).studentCode;
+    observedCodes.push(code);
+    if (submissions.length === 3) await holdResponse;
     return route.fulfill({
       json: {
         data: [
           {
             id: crypto.randomUUID(),
-            studentCode: submissions.length === 2 ? "02074" : "02075",
+            studentCode: code,
             name: "นักเรียนจำลอง",
             score: 20,
             maxScore: 20,
@@ -457,22 +482,44 @@ test("continuous scanning keeps the camera live, retains failed images, retries 
     });
   });
   await page.addInitScript(
-    async (png) => {
+    async (pngs) => {
       const canvas = document.createElement("canvas");
       canvas.width = 1200;
       canvas.height = 1600;
       const ctx = canvas.getContext("2d")!;
-      const image = new Image();
-      image.src = png;
-      await image.decode();
+      const images = await Promise.all(
+        pngs.map(async (src) => {
+          const image = new Image();
+          image.src = src;
+          await image.decode();
+          return image;
+        }),
+      );
       let present = true;
+      let index = 0;
+      let holdEncodes = false;
+      const pendingEncodes: (() => void)[] = [];
+      const toBlob = HTMLCanvasElement.prototype.toBlob;
+      HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
+        const encode = () => toBlob.call(this, callback, type, quality);
+        if (holdEncodes) pendingEncodes.push(encode);
+        else encode();
+      };
+      window.addEventListener("test-hold-encodes", (event) => {
+        holdEncodes = (event as CustomEvent<boolean>).detail;
+        if (!holdEncodes)
+          pendingEncodes.splice(0).forEach((encode) => encode());
+      });
+      window.addEventListener("test-paper-index", (event) => {
+        index = (event as CustomEvent<number>).detail;
+      });
       window.addEventListener("test-paper-presence", (event) => {
         present = (event as CustomEvent<boolean>).detail;
       });
       const draw = () => {
         ctx.fillStyle = "#273642";
         ctx.fillRect(0, 0, 1200, 1600);
-        if (present) ctx.drawImage(image, 150, 160, 900, 1273);
+        if (present) ctx.drawImage(images[index], 150, 160, 900, 1273);
       };
       draw();
       Object.defineProperty(window, "ImageCapture", {
@@ -491,7 +538,9 @@ test("continuous scanning keeps the camera live, retains failed images, retries 
         },
       });
     },
-    `data:image/png;base64,${image.toString("base64")}`,
+    [image, second.image, third.image].map(
+      (png) => `data:image/png;base64,${png.toString("base64")}`,
+    ),
   );
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/scan");
@@ -521,11 +570,15 @@ test("continuous scanning keeps the camera live, retains failed images, retries 
             .readyState,
       ),
   ).toBe("live");
-  await page.evaluate(() =>
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new CustomEvent("test-hold-encodes", { detail: true }),
+    );
+    window.dispatchEvent(new CustomEvent("test-paper-index", { detail: 1 }));
     window.dispatchEvent(
       new CustomEvent("test-paper-presence", { detail: false }),
-    ),
-  );
+    );
+  });
   await expect(page.locator(".camera-status")).toContainText(
     "วางจุดดำทั้ง 4 มุมให้อยู่ในกรอบมุมจอ",
     { timeout: 15000 },
@@ -536,11 +589,40 @@ test("continuous scanning keeps the camera live, retains failed images, retries 
     ),
   );
   await expect(page.locator(".scan-batch-status")).toContainText(
-    "บันทึกแล้ว 2 ใบ",
+    "บันทึกแล้ว 1 ใบ · รอบันทึก 1 ภาพ",
     { timeout: 30000 },
   );
-  expect(submissions).toHaveLength(3);
+  await expect(
+    page.getByRole("button", { name: "รับใบถัดไป", exact: true }),
+  ).toBeEnabled();
+  expect(submissions).toHaveLength(2);
+  // Replace the page without a frame of empty background.
+  await page.evaluate(() =>
+    window.dispatchEvent(new CustomEvent("test-paper-index", { detail: 2 })),
+  );
+  await page.waitForTimeout(300);
+  await page.getByRole("button", { name: "รับใบถัดไป", exact: true }).click();
+  await expect(page.locator(".scan-batch-status")).toContainText(
+    "บันทึกแล้ว 1 ใบ · รอบันทึก 2 ภาพ",
+  );
+  expect(submissions).toHaveLength(2);
+  await page.evaluate(() =>
+    window.dispatchEvent(
+      new CustomEvent("test-hold-encodes", { detail: false }),
+    ),
+  );
+  await expect.poll(() => submissions.length).toBe(3);
+  await expect(page.locator(".scan-batch-status")).toContainText(
+    "บันทึกแล้ว 1 ใบ · รอบันทึก 2 ภาพ",
+  );
+  releaseResponse();
+  await expect(page.locator(".scan-batch-status")).toContainText(
+    "บันทึกแล้ว 3 ใบ",
+  );
+  expect(submissions).toHaveLength(4);
   expect(submissions[2].requestId).not.toBe(submissions[1].requestId);
+  expect(submissions[3].requestId).not.toBe(submissions[2].requestId);
+  expect(observedCodes).toEqual(["02074", "02075", "02076"]);
   for (const [name, width, height] of [
     ["phone", 390, 844],
     ["ipad", 768, 1024],

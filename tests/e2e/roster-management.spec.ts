@@ -160,40 +160,134 @@ function workbook(rows: string[][]) {
   return XLSX.write(book, { type: "buffer", bookType: "xlsx" });
 }
 
-test("a paged connected review loads one detail and confirms through the existing authoritative RPC", async ({
+test("stages edits across students with one write, shows proof marks and removes a scan without typing", async ({
   page,
 }) => {
   const runtimeErrors: string[] = [];
   page.on("pageerror", (error) => runtimeErrors.push(error.message));
-  const f = await rosterBrowserFixture(page);
+  const f = await rosterBrowserFixture(page, teacherA, false, true);
   try {
-    const old = await f.exam();
-    await page.goto("/review");
-    await expect(
-      page.getByRole("button", { name: "ยืนยันคะแนน", exact: true }),
-    ).toBeEnabled({ timeout: 30000 });
-    expect(
-      f.requests.filter((r) => r.method === "GET" && r.view === "detail"),
-    ).toHaveLength(1);
-    await expect(page.locator(".answer-review-scroll tbody tr")).toHaveCount(
-      20,
+    const reviewed = await f.exam(0);
+    const blank = await f.exam(1, reviewed.examId);
+    const removed = await f.exam(0);
+    await f.db.query(
+      `update detected_answers
+      set detection_status=case question_number when 2 then 'ambiguous' when 3 then 'multiple' else 'valid' end,
+        detected_answer=case question_number when 1 then 'B' when 2 then 'A' else null end,
+        fills=case question_number when 1 then '[0,90,0,0]' when 2 then '[40,0,0,0]' else '[80,0,70,0]' end::jsonb
+      where scan_id=$1 and question_number between 1 and 3`,
+      [reviewed.scanId],
     );
+    await f.db.query("select private.recalculate_scan($1)", [reviewed.scanId]);
+    await page.goto("/review");
+    const select = page.getByRole("combobox", { name: "เลือกกระดาษคำตอบ" });
+    const table = page.locator(".answer-review-scroll table");
+    await select.selectOption(reviewed.scanId);
+    await expect(table.locator("tbody tr")).toHaveCount(20);
+    const proof = page.locator(".scan-proof svg");
+    await expect(
+      proof.locator("[data-question='1'][data-option='0'] [data-mark=key]"),
+    ).toHaveCount(1);
+    await expect(
+      proof.locator("[data-question='1'][data-option='1'] [data-mark=wrong]"),
+    ).toHaveCount(1);
+    await expect(
+      proof.locator("[data-question='3'] [data-mark=check]"),
+    ).toHaveCount(2);
+    await expect(
+      proof.locator("[data-question='2'] [data-mark=check]"),
+    ).toHaveCount(1);
+    await page.screenshot({
+      path: ".impeccable/review/review-batch-connected.png",
+      fullPage: true,
+    });
+    const originalView = await proof.getAttribute("viewBox");
+    await page.getByRole("button", { name: "ดูภาพข้อ 2", exact: true }).click();
+    await expect(proof).not.toHaveAttribute("viewBox", originalView!);
+    await page.getByRole("button", { name: "ดูทั้งใบ", exact: true }).click();
+    await expect(proof).toHaveAttribute("viewBox", originalView!);
+    await page.getByRole("button", { name: "ซ่อนจุดสี", exact: true }).click();
+    await expect(proof.locator("[data-mark]")).toHaveCount(0);
+    await page.getByRole("button", { name: "แสดงจุดสี", exact: true }).click();
+    for (const question of [1, 2])
+      await page
+        .getByRole("group", { name: "เลือกคำตอบข้อ " + question, exact: true })
+        .getByRole("button", { name: "ก", exact: true })
+        .click();
+    const confirm = page.getByRole("checkbox", {
+      name: "ยืนยันคะแนนเมื่อบันทึก",
+    });
+    await confirm.check();
+    // The second sheet must preserve the first draft even with a different filter.
     await page
-      .getByRole("button", { name: "ยืนยันคะแนน", exact: true })
+      .getByRole("textbox", { name: "ค้นหารายการตรวจสอบ" })
+      .fill("00124");
+    await select.selectOption(blank.scanId);
+    await page.locator(".review-blank-menu > summary").click();
+    await page
+      .getByRole("button", { name: "ทั้งใบไม่ตอบ", exact: true })
       .click();
     await page
       .getByRole("dialog")
-      .getByRole("button", { name: "ยืนยันคะแนน", exact: true })
+      .getByRole("button", { name: "ตั้งเป็นไม่ตอบ", exact: true })
       .click();
-    await expect(page.getByRole("dialog")).toBeHidden();
+    await expect(page.locator(".review-save-summary")).toContainText(
+      "รอบันทึก 2 ใบ · 22 ข้อ · ยืนยัน 1 ใบ",
+    );
+    expect(f.requests.filter(({ method }) => method === "PATCH")).toHaveLength(
+      0,
+    );
+    await page
+      .getByRole("button", { name: "บันทึกการแก้ไข", exact: true })
+      .click();
+    await expect(page.locator(".review-save-summary")).toContainText(
+      "บันทึกแล้ว 2 ใบ · ยืนยันคะแนน 1 ใบ",
+    );
+    expect(
+      f.requests
+        .filter(({ method }) => method === "PATCH")
+        .map(({ action }) => action),
+    ).toEqual(["save_reviews"]);
+    const grades = (
+      await f.db.query<{ scan_id: string; status: string; score: number }>(
+        "select scan_id,status,score::integer from exam_results where scan_id=any($1::uuid[])",
+        [[reviewed.scanId, blank.scanId]],
+      )
+    ).rows;
+    expect(
+      grades.find((grade) => grade.scan_id === reviewed.scanId),
+    ).toMatchObject({ status: "confirmed", score: 19 });
+    expect(
+      grades.find((grade) => grade.scan_id === blank.scanId),
+    ).toMatchObject({ status: "pending_review", score: 0 });
+
+    await page.getByRole("textbox", { name: "ค้นหารายการตรวจสอบ" }).fill("");
+    await select.selectOption(removed.scanId);
+    const remove = page.getByRole("button", { name: "ลบรูป", exact: true });
+    await remove.click();
+    const dialog = page.getByRole("dialog", { name: "ลบรูปออกจากคิวตรวจ" });
+    await expect(dialog.getByRole("textbox")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "ยกเลิก", exact: true }).click();
+    await expect(remove).toBeFocused();
+    expect(f.requests.filter(({ action }) => action === "reject")).toHaveLength(
+      0,
+    );
+    await remove.click();
+    await dialog
+      .getByRole("button", { name: "ยืนยันลบรูป", exact: true })
+      .click();
+    await expect(dialog).toBeHidden();
+    expect(f.requests.filter(({ action }) => action === "reject")).toHaveLength(
+      1,
+    );
     expect(
       (
-        await f.db.query<{ status: string }>(
-          "select status from public.exam_results where scan_id=$1",
-          [old.scanId],
+        await f.db.query(
+          "select reason from audit_logs where action='reject_scan' and resource_id=$1",
+          [removed.scanId],
         )
-      ).rows[0].status,
-    ).toBe("confirmed");
+      ).rows[0],
+    ).toEqual({ reason: "ครูยืนยันนำภาพออกจากคิวตรวจ" });
     expect(runtimeErrors).toEqual([]);
   } finally {
     await f.db.close();

@@ -236,12 +236,21 @@ describe("scan HTTP boundary with real compressed QR/OMR pixels", () => {
     vi.stubEnv("SITE_NAME", "scansob");
     vi.stubEnv("URL", "https://scansob.netlify.app");
     try {
-      const raw = await sharp(Buffer.from(single.split(",")[1], "base64")).jpeg({ quality: 85 }).toBuffer();
+      const raw = await sharp(Buffer.from(single.split(",")[1], "base64"))
+        .jpeg({ quality: 85 })
+        .toBuffer();
       const request = binaryPost(raw, {}, "https://scansob.netlify.app");
-      const response = await POST(new Request("https://6ae3351c95c208097f868f58--scansob.netlify.app/api/scan-records", request));
+      const response = await POST(
+        new Request(
+          "https://6ae3351c95c208097f868f58--scansob.netlify.app/api/scan-records",
+          request,
+        ),
+      );
       expect(response.status).toBe(201);
       expect(Buffer.from(mock.upload.mock.calls[0][1])).toEqual(raw);
-    } finally { vi.unstubAllEnvs(); }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
   it("rejects an upside-down sheet BEFORE reading student IDs or saving scores", async () => {
     const raw = await sharp(Buffer.from(single.split(",")[1], "base64"))
@@ -415,17 +424,13 @@ describe("scan HTTP boundary with real compressed QR/OMR pixels", () => {
       }),
     });
   });
-  it("rejects stale edits and requires correction/rejection reasons", async () => {
+  it("rejects stale edits without writing to the current result", async () => {
     const patch = (input: unknown) =>
       new Request("http://localhost/api/scan-records", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
       });
-    expect(
-      (await PATCH(patch({ scanId: examId, revision: 1, action: "reject" })))
-        .status,
-    ).toBe(422);
     mock.rpc.mockResolvedValue({
       data: null,
       error: { message: "STALE_REVIEW" },
@@ -472,14 +477,17 @@ describe("scan HTTP boundary with real compressed QR/OMR pixels", () => {
       input: { ...command, school_id: "20000000-0000-4000-8000-000000000099" },
     });
   });
-  it("allows answer correction and student identification without typing a reason, while requiring a reason for reject", async () => {
+  it("records an audit reason for corrections, identification and rejection without requiring input", async () => {
     const patch = (body: unknown) =>
       new Request("http://localhost/api/scan-records", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-    mock.rpc.mockResolvedValue({ data: { id: examId, revision: 2 }, error: null });
+    mock.rpc.mockResolvedValue({
+      data: { id: examId, revision: 2 },
+      error: null,
+    });
     expect(
       (
         await PATCH(
@@ -539,8 +547,62 @@ describe("scan HTTP boundary with real compressed QR/OMR pixels", () => {
           }),
         )
       ).status,
+    ).toBe(200);
+    expect(mock.rpc).toHaveBeenCalledWith("review_scan", {
+      input: {
+        scanId: examId,
+        revision: 3,
+        action: "reject",
+        reason: "ครูยืนยันนำภาพออกจากคิวตรวจ",
+        school_id: "20000000-0000-4000-8000-000000000099",
+      },
+    });
+  });
+  it("validates draft edits before the workspace-scoped batch RPC", async () => {
+    const patch = (items: unknown) =>
+      new Request("http://localhost/api/scan-records", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "save_reviews", items }),
+      });
+    const entry = {
+      scanId: examId,
+      revision: 1,
+      requestId: "30000000-0000-4000-8000-000000000001",
+      studentCode: "02074",
+      corrections: [
+        { question: 1, choice: null },
+        { question: 7, choice: "B" },
+      ],
+      confirm: true,
+    };
+    expect((await PATCH(patch([{ ...entry, studentCode: 2074 }]))).status).toBe(
+      422,
+    );
+    expect(
+      (
+        await PATCH(
+          patch([
+            {
+              ...entry,
+              corrections: [...entry.corrections, entry.corrections[0]],
+            },
+          ]),
+        )
+      ).status,
     ).toBe(422);
     expect(mock.rpc).not.toHaveBeenCalled();
+    mock.rpc.mockResolvedValue({
+      data: [{ scanId: examId, saved: true, confirmed: true }],
+      error: null,
+    });
+    expect((await PATCH(patch([entry]))).status).toBe(200);
+    expect(mock.rpc).toHaveBeenCalledWith("save_scan_review_batch", {
+      input: {
+        school_id: "20000000-0000-4000-8000-000000000099",
+        items: [entry],
+      },
+    });
   });
   it("validates public QR payloads without accepting unrelated QR links", async () => {
     expect(

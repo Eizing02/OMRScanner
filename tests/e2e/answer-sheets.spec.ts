@@ -156,10 +156,10 @@ test("live single-sheet layout, version-safe changes, matching keys and real PDF
   await (await download).saveAs("output/pdf/answer-sheet-60-test.pdf");
   await page.goto("/review");
   await page
-    .getByRole("button", { name: "แก้คำตอบข้อ 7", exact: true })
+    .getByRole("button", { name: "ดูภาพข้อ 7", exact: true })
     .scrollIntoViewIfNeeded();
   await expect(
-    page.getByRole("button", { name: "แก้คำตอบข้อ 7", exact: true }),
+    page.getByRole("button", { name: "ดูภาพข้อ 7", exact: true }),
   ).toBeVisible();
   await expect(page.locator(".workspace-actionbar")).toContainText(
     "19 / 20 คะแนน",

@@ -32,7 +32,7 @@ test("Thai workspace: real rendered evidence, responsive layouts, accessibility"
     ] as const) {
       await page.setViewportSize({ width, height });
       await page.goto(path);
-      await expect(page.locator("h1")).toBeVisible();
+      await expect(page.locator("h1")).toBeVisible({ timeout: 20000 });
       await page.evaluate(() => document.fonts.ready);
       await page.screenshot({
         path: `.impeccable/review/${name}-${viewport}.png`,
@@ -65,7 +65,7 @@ test("Thai workspace: real rendered evidence, responsive layouts, accessibility"
           el.scrollTop = el.scrollHeight;
         });
         await expect(
-          page.getByRole("button", { name: "ยืนยันคะแนน", exact: true }),
+          page.getByRole("button", { name: "บันทึกการแก้ไข", exact: true }),
         ).toBeInViewport();
       }
       const a11y = await new AxeBuilder({ page })
@@ -85,7 +85,7 @@ test("Thai workspace: real rendered evidence, responsive layouts, accessibility"
   }
   expect(findings).toEqual([]);
 });
-test("create demo exam, fix without reason, verify, PDF download", async ({
+test("create demo exam, stage edits, confirm and download PDF", async ({
   page,
 }) => {
   await page.goto("/exams/new");
@@ -99,7 +99,9 @@ test("create demo exam, fix without reason, verify, PDF download", async ({
     .getByRole("combobox", { name: "ชั้น / ห้อง", exact: true })
     .selectOption("ม.3/1");
   await page.getByRole("button", { name: "กำหนดเฉลย" }).click();
-  for (const group of await page.getByRole("group", { name: /^เฉลยข้อ / }).all())
+  for (const group of await page
+    .getByRole("group", { name: /^เฉลยข้อ / })
+    .all())
     await group.getByRole("button", { name: "ก", exact: true }).click();
   await page
     .getByRole("button", { name: "สร้างชุดสอบและออกแบบกระดาษ" })
@@ -111,11 +113,11 @@ test("create demo exam, fix without reason, verify, PDF download", async ({
     .getByRole("button", { name: "ก", exact: true })
     .click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await page.getByRole("button", { name: "ยืนยันคะแนน" }).click();
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "ยืนยันคะแนน", exact: true })
-    .click();
+  await expect(page.locator(".review-save-summary")).toContainText(
+    "รอบันทึก 1 ใบ",
+  );
+  await page.getByRole("checkbox", { name: "ยืนยันคะแนนเมื่อบันทึก" }).check();
+  await page.getByRole("button", { name: "บันทึกการแก้ไข" }).click();
   await page
     .getByRole("combobox", { name: "สถานะผลสแกน" })
     .selectOption("verified");

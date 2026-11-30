@@ -42,7 +42,7 @@ test("review gives questions the main scroll area on desktop, phones and both iP
     await page.setViewportSize({ width, height });
     await page.evaluate(() => document.fonts.ready);
     await expect(
-      page.getByRole("button", { name: "แก้คำตอบข้อ 20", exact: true }),
+      page.getByRole("button", { name: "ดูภาพข้อ 20", exact: true }),
     ).toBeAttached();
     const questions = page.locator(".answer-review-scroll");
     await expect(questions).toBeVisible();
@@ -50,12 +50,15 @@ test("review gives questions the main scroll area on desktop, phones and both iP
       const box = el.getBoundingClientRect();
       return {
         height: el.clientHeight,
+        header: el.querySelector("thead")!.getBoundingClientRect().height,
         row: el.querySelector("tbody tr")!.getBoundingClientRect().height,
         bottom: box.bottom,
         scroll: el.scrollHeight,
       };
     });
-    expect(dimensions.height / dimensions.row).toBeGreaterThanOrEqual(5);
+    expect(
+      (dimensions.height - dimensions.header) / dimensions.row,
+    ).toBeGreaterThanOrEqual(5);
     expect(dimensions.bottom).toBeLessThan(height);
     expect(
       await page.evaluate(
@@ -75,13 +78,19 @@ test("review gives questions the main scroll area on desktop, phones and both iP
     ).toEqual([]);
     await questions.evaluate((el) => (el.scrollTop = el.scrollHeight));
     await expect(
-      page.getByRole("button", { name: "แก้คำตอบข้อ 20", exact: true }),
+      page.getByRole("button", { name: "ดูภาพข้อ 20", exact: true }),
     ).toBeInViewport();
     await questions.evaluate((el) => (el.scrollTop = 0));
     if (width <= 1200) {
-      await page.getByRole("button", { name: "ภาพสแกน", exact: true }).click();
+      await page.locator(".review-student-name").click();
       await expect(questions).toBeHidden();
       await expect(page.locator(".review-image-panel")).toBeVisible();
+      await expect(page.locator(".scan-proof [data-mark=key]")).toHaveCount(20);
+      await expect(page.getByRole("button", { name: "ขยายภาพ" })).toBeVisible();
+      await page.screenshot({
+        path: `.impeccable/review/review-proof-${name}.png`,
+        fullPage: true,
+      });
       await page
         .getByRole("button", { name: "คำตอบและคะแนน", exact: true })
         .click();

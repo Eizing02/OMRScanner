@@ -49,6 +49,7 @@ export function defaultReviewReason(
 ) {
   if (action === "correct") return "ครูตรวจเลือกคำตอบจากภาพสแกน";
   if (action === "identify") return "ครูระบุตัวนักเรียนจากภาพสแกน";
+  if (action === "reject") return "ครูยืนยันนำภาพออกจากคิวตรวจ";
   return "";
 }
 export const reviewInputSchema = z
@@ -65,16 +66,56 @@ export const reviewInputSchema = z
     reason: z.string().trim().max(500).default(""),
   })
   .superRefine((v, ctx) => {
-    if (v.action === "reject" && v.reason.length < 3)
-      ctx.addIssue({
-        code: "custom",
-        message: "กรุณาระบุเหตุผลอย่างน้อย 3 ตัวอักษร",
-      });
     if (v.action === "correct" && (!v.question || v.choice === undefined))
       ctx.addIssue({ code: "custom", message: "เลือกข้อและคำตอบที่แก้ไข" });
     if (v.action === "identify" && !v.studentCode)
       ctx.addIssue({ code: "custom", message: "เลือกรหัสนักเรียนก่อนบันทึก" });
   });
+export const REVIEW_BATCH_LIMIT = 50;
+const reviewDraftSchema = z
+  .object({
+    scanId: z.uuid().toLowerCase(),
+    revision: z.number().int().positive(),
+    requestId: z.uuid().toLowerCase(),
+    studentCode: z
+      .string()
+      .regex(/^\d{5}$/)
+      .optional(),
+    corrections: z
+      .array(
+        z.object({
+          question: z.number().int().min(1).max(60),
+          choice: z.enum(["A", "B", "C", "D", "E"]).nullable(),
+        }),
+      )
+      .max(60),
+    confirm: z.boolean(),
+  })
+  .superRefine((entry, ctx) => {
+    if (
+      new Set(entry.corrections.map((c) => c.question)).size !==
+      entry.corrections.length
+    )
+      ctx.addIssue({ code: "custom", message: "พบข้อที่แก้ไขซ้ำ" });
+    if (!entry.corrections.length && !entry.studentCode && !entry.confirm)
+      ctx.addIssue({ code: "custom", message: "ยังไม่มีการแก้ไขให้บันทึก" });
+  });
+export const saveReviewBatchSchema = z
+  .object({
+    action: z.literal("save_reviews"),
+    items: z.array(reviewDraftSchema).min(1).max(REVIEW_BATCH_LIMIT),
+  })
+  .superRefine((value, ctx) => {
+    if (new Set(value.items.map((i) => i.scanId)).size !== value.items.length)
+      ctx.addIssue({ code: "custom", message: "รายการซ้ำ" });
+  });
+export type ReviewDraftInput = z.infer<typeof reviewDraftSchema>;
+export type ReviewDraftOutcome = {
+  scanId: string;
+  saved: boolean;
+  confirmed: boolean;
+  reason?: string;
+};
 export const batchReviewSchema = z
   .object({
     action: z.enum(["preview_confirm", "confirm_batch"]),
@@ -86,7 +127,7 @@ export const batchReviewSchema = z
         }),
       )
       .min(1)
-      .max(50),
+      .max(REVIEW_BATCH_LIMIT),
   })
   .superRefine((value, ctx) => {
     if (new Set(value.items.map((i) => i.scanId)).size !== value.items.length)

@@ -1,18 +1,32 @@
 import type { Page } from "@playwright/test";
-import { rosterFixture } from "../student-roster-fixture";
+import { rosterFixture, signedPairingFixture } from "../student-roster-fixture";
 import { owner, teacherA } from "../score-integration-fixture";
 import { rosterCommandSchema, rosterRpcInput } from "@/types/roster";
 import { scoreRow } from "@/lib/grading/recalculate";
 import type { Exam } from "@/types/exam";
 import type { ReviewItem } from "@/types/result";
 import { readFile } from "node:fs/promises";
+import { captureFixture } from "../capture-fixture";
 
 export async function rosterBrowserFixture(
   page: Page,
   initialActor = teacherA,
   lifecycle = false,
+  reviewDrafts = false,
 ) {
-  const f = await rosterFixture(true, true);
+  const f = reviewDrafts
+    ? await signedPairingFixture()
+    : await rosterFixture(true, true);
+  if (reviewDrafts) {
+    for (const file of [
+      "202611180025_word_score_export.sql",
+      "202611300026_review_drafts.sql",
+    ])
+      await f.db.exec(await readFile(`supabase/migrations/${file}`, "utf8"));
+  }
+  const evidence = reviewDrafts
+    ? (await captureFixture()).image.toString("base64")
+    : "";
   if (lifecycle) {
     for (const file of [
       "202610280017_print_v5.sql",
@@ -26,7 +40,12 @@ export async function rosterBrowserFixture(
     );
   }
   let actor = initialActor;
-  const requests: { method: string; path: string; view: string | null }[] = [];
+  const requests: {
+    method: string;
+    path: string;
+    view: string | null;
+    action?: string;
+  }[] = [];
   await page.route("https://accounts-test.supabase.co/**", (r) =>
     r.fulfill({ status: 401, json: { error: "synthetic_session" } }),
   );
@@ -37,6 +56,10 @@ export async function rosterBrowserFixture(
       method: request.method(),
       path: url.pathname,
       view: url.searchParams.get("view"),
+      action:
+        request.method() === "PATCH"
+          ? request.postDataJSON()?.action
+          : undefined,
     });
     try {
       const access = await f.rpc<{ schoolId: string; role: string }>(
@@ -86,20 +109,26 @@ export async function rosterBrowserFixture(
         }
       } else if (url.pathname === "/api/scan-records") {
         const query = Object.fromEntries(url.searchParams);
-        if (request.method() === "PATCH")
+        if (request.method() === "PATCH") {
+          const input = request.postDataJSON();
           data = await f.rpc(
             actor,
-            request.postDataJSON().action === "preview_confirm"
+            input.action === "preview_confirm"
               ? "preview_scan_confirmation"
-              : request.postDataJSON().action === "confirm_batch"
+              : input.action === "confirm_batch"
                 ? "confirm_scan_batch"
-                : "review_scan",
+                : input.action === "save_reviews"
+                  ? "save_scan_review_batch"
+                  : "review_scan",
             {
-              ...request.postDataJSON(),
+              ...input,
+              ...(input.action === "reject"
+                ? { reason: "ครูยืนยันนำภาพออกจากคิวตรวจ" }
+                : {}),
               school_id: tenant,
             },
           );
-        else if (query.media) {
+        } else if (query.media) {
           const template = (
             await f.asUser<{ layout_json: unknown; omr_json: unknown }>(
               actor,
@@ -110,8 +139,9 @@ export async function rosterBrowserFixture(
           if (!template) throw Error("FORBIDDEN");
           data = {
             original: null,
-            processed:
-              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVy8AAAAASUVORK5CYII=",
+            processed: evidence
+              ? `data:image/png;base64,${evidence}`
+              : "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVy8AAAAASUVORK5CYII=",
             template,
           };
         } else {

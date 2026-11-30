@@ -11,6 +11,7 @@ import {
   defaultReviewReason,
   reviewInputSchema,
   batchReviewSchema,
+  saveReviewBatchSchema,
   setTokenSchema,
   type LockedScanTemplate,
 } from "@/types/scan";
@@ -406,6 +407,23 @@ export async function PATCH(request: Request) {
   try {
     const { db, schoolId } = await context(true);
     const raw = await requestBody(request);
+    if (raw?.action === "save_reviews") {
+      const draft = saveReviewBatchSchema.safeParse(raw);
+      if (!draft.success)
+        throw new ApiError(
+          "INVALID_REVIEW",
+          draft.error.issues[0]?.message ?? "ตรวจข้อมูลก่อนบันทึก",
+          422,
+        );
+      const result = await db.rpc("save_scan_review_batch", {
+        input: {
+          school_id: schoolId,
+          items: draft.data.items,
+        },
+      });
+      if (result.error) throw scanDatabaseError(result.error.message);
+      return json(result.data);
+    }
     const batch = batchReviewSchema.safeParse(raw);
     if (batch.success) {
       const result = await db.rpc(

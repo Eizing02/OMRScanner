@@ -26,7 +26,10 @@ import { isPortraitA4Template } from "@/lib/omr/school-grid";
 import { warpCanvas } from "@/lib/omr/perspective-canvas";
 import { compressScanBlob, retainCaptureBlob } from "@/lib/omr/compress-image";
 import { startCameraLoop } from "@/lib/omr/camera-loop";
-import { captureCameraFrame, captureCameraStill } from "@/lib/omr/camera-capture";
+import {
+  captureCameraFrame,
+  captureCameraStill,
+} from "@/lib/omr/camera-capture";
 import { scannerPhase } from "@/lib/omr/scanner-state";
 import { templateOverlay } from "@/lib/omr/template-overlay";
 import {
@@ -133,9 +136,10 @@ export function Scanner({ examId }: { examId?: string }) {
   const continuousRef = useRef(true);
   const queue = useRef<QueuedScan<LockedScanTemplate>[]>([]);
   const [queueView, setQueueView] = useState<
-    { id: string; state: string; message?: string }[]
+    Pick<QueuedScan<LockedScanTemplate>, "id" | "state" | "message">[]
   >([]);
   const [savedCount, setSavedCount] = useState(0);
+  const [waitingForNextPaper, setWaitingForNextPaper] = useState(false);
   const queueSending = useRef(false);
   const queueController = useRef<AbortController | null>(null);
   const paperRearm = useRef(new PaperRearm());
@@ -188,7 +192,7 @@ export function Scanner({ examId }: { examId?: string }) {
     try {
       while (queue.current.length && mounted.current && isCurrentWorkspace()) {
         const job = queue.current[0];
-        if (job.state === "failed") break;
+        if (job.state !== "waiting" || !job.files) break;
         job.state = "sending";
         paintQueue();
         const controller = new AbortController();
@@ -200,7 +204,12 @@ export function Scanner({ examId }: { examId?: string }) {
             {
               method: "POST",
               signal: controller.signal,
-              body: scanUploadForm({ ...job, examId: job.template.exam_id }),
+              body: scanUploadForm({
+                id: job.id,
+                processed: job.files.processed,
+                paper: job.paper,
+                examId: job.template.exam_id,
+              }),
             },
             true,
           );
@@ -233,6 +242,93 @@ export function Scanner({ examId }: { examId?: string }) {
       queueSending.current = false;
     }
   }
+  function schedulePreparation(job: QueuedScan<LockedScanTemplate>) {
+    job.state = "preparing";
+    job.message = undefined;
+    paintQueue();
+    // Let the live camera resume sampling before either JPEG encode.
+    window.setTimeout(async () => {
+      const frames = job.frames;
+      if (!frames || !mounted.current || !isCurrentWorkspace()) return;
+      const [processed, original] = await Promise.allSettled([
+        compressScanBlob(frames.processed, 1800),
+        frames.original instanceof Blob
+          ? frames.original
+          : retainCaptureBlob(frames.original),
+      ]);
+      if (
+        !mounted.current ||
+        !isCurrentWorkspace() ||
+        !queue.current.includes(job)
+      )
+        return;
+      if (processed.status === "fulfilled" && original.status === "fulfilled") {
+        job.files = { processed: processed.value, original: original.value };
+        frames.processed.width = frames.processed.height = 0;
+        if (frames.original instanceof HTMLCanvasElement)
+          frames.original.width = frames.original.height = 0;
+        job.frames = undefined;
+        job.state = "waiting";
+        paintQueue();
+        void drainQueue();
+      } else {
+        job.state = "failed";
+        job.message = "เตรียมไฟล์ภาพไม่สำเร็จ ลองอีกครั้งหรือเปิดตรวจภาพ";
+        paintQueue();
+      }
+    }, 0);
+  }
+  function enqueueCapture(
+    original: HTMLCanvasElement,
+    processed: HTMLCanvasElement,
+    locked: LockedScanTemplate,
+    singlePaper: boolean,
+    originalBlob?: Blob,
+  ) {
+    if (
+      !mounted.current ||
+      !isCurrentWorkspace() ||
+      queue.current.length >= SCAN_QUEUE_LIMIT ||
+      queue.current.some((job) => job.state === "failed")
+    )
+      return false;
+    const job: QueuedScan<LockedScanTemplate> = {
+      id: crypto.randomUUID(),
+      frames: { original: originalBlob ?? original, processed },
+      template: locked,
+      paper: singlePaper ? "single" : "a4",
+      state: "preparing",
+    };
+    queue.current.push(job);
+    if (originalBlob) original.width = original.height = 0;
+    paperRearm.current.captured();
+    setWaitingForNextPaper(true);
+    quadTracker.current.reset();
+    setLiveLocks([false, false, false, false]);
+    setLiveCorners([null, null, null, null]);
+    stable.current = 0;
+    setProgress(0);
+    setStatus("ready");
+    setCaptureHint("รับภาพแล้ว · ยกใบเดิมออกเพื่อสแกนต่อ");
+    schedulePreparation(job);
+    playCaptureFeedback();
+    return true;
+  }
+  function readyForNextPaper() {
+    if (
+      !paperRearm.current.blocked ||
+      fired.current ||
+      queue.current.length >= SCAN_QUEUE_LIMIT ||
+      queue.current.some((job) => job.state === "failed")
+    )
+      return;
+    paperRearm.current.reset();
+    triedStillForPaper.current = false;
+    nextQualityCheck.current = 0;
+    setWaitingForNextPaper(false);
+    setStatus("searching");
+    setCaptureHint("วางใบถัดไปให้จุดดำเข้ากรอบ");
+  }
   async function inspectQueued() {
     const job = queue.current[0];
     if (!job || job.state !== "failed") return;
@@ -248,12 +344,20 @@ export function Scanner({ examId }: { examId?: string }) {
       return canvas;
     };
     try {
-      const original = await decode(job.original),
-        processed = await decode(job.processed);
+      const files = job.files;
+      const retained = files?.original ?? job.frames?.original;
+      const original =
+        retained instanceof Blob ? await decode(retained) : retained;
+      const processed = files
+        ? await decode(files.processed)
+        : job.frames?.processed;
+      if (!original || !processed) throw new Error("SCAN_FRAMES_MISSING");
       if (
         !mounted.current ||
         current !== epoch.current ||
-        !isCurrentWorkspace()
+        !isCurrentWorkspace() ||
+        queue.current[0] !== job ||
+        job.state !== "failed"
       )
         return;
       setContinuous(false);
@@ -265,7 +369,9 @@ export function Scanner({ examId }: { examId?: string }) {
       setSingle(job.paper === "single");
       singleRef.current = job.paper === "single";
       setDimensions({ width: processed.width, height: processed.height });
-      scanRequest.current = { id: job.id, processed: job.processed };
+      scanRequest.current = files
+        ? { id: job.id, processed: files.processed }
+        : null;
       setReceipt([]);
       setError(job.message ?? "");
       setFromCamera(true);
@@ -383,6 +489,12 @@ export function Scanner({ examId }: { examId?: string }) {
       releaseDetector();
       submitController.current?.abort();
       queueController.current?.abort();
+      for (const job of queue.current) {
+        if (!job.frames) continue;
+        if (job.frames.original instanceof HTMLCanvasElement)
+          job.frames.original.width = job.frames.original.height = 0;
+        job.frames.processed.width = job.frames.processed.height = 0;
+      }
       queue.current = [];
       // eslint-disable-next-line react-hooks/exhaustive-deps
       templateCache.current.clear();
@@ -615,9 +727,7 @@ export function Scanner({ examId }: { examId?: string }) {
     paper: { width: number; height: number; single: boolean },
     cameraEpoch: number,
   ) {
-    const still = await captureCameraStill(
-      stream.current?.getVideoTracks()[0],
-    );
+    const still = await captureCameraStill(stream.current?.getVideoTracks()[0]);
     if (!still) return null;
     let crop: HTMLCanvasElement | undefined;
     let accepted = false;
@@ -776,11 +886,7 @@ export function Scanner({ examId }: { examId?: string }) {
           cameraEpoch,
         );
       }
-      if (
-        !mounted.current ||
-        cameraEpoch !== epoch.current ||
-        !autoRef.current
-      )
+      if (!mounted.current || cameraEpoch !== epoch.current || !autoRef.current)
         return;
       if (quality && !still) {
         nextQualityCheck.current = Date.now() + 140;
@@ -789,46 +895,20 @@ export function Scanner({ examId }: { examId?: string }) {
         return;
       }
 
-      // Step 4: Instant lock! Ensure engine state is recorded, feedback, and enqueue.
-      if (!detector.current) await ensureDetector().catch(() => undefined);
-      if (!mounted.current || cameraEpoch !== epoch.current) return;
-      if (detector.current) setEngineName(detector.current.engine);
-      setCapturing(true);
-      playCaptureFeedback();
-      setStatus("ready");
       setFromCamera(true);
-
       const sourceFrame = still?.canvas ?? videoCanvas;
       const rectified = still?.crop ?? processed;
       if (continuousRef.current) {
-        const processedBlob = await compressScanBlob(rectified, 1800);
-        const original =
-          still?.originalBlob ?? (await retainCaptureBlob(sourceFrame));
-        if (
-          !mounted.current ||
-          cameraEpoch !== epoch.current ||
-          !isCurrentWorkspace()
-        )
-          return;
-        queue.current.push({
-          id: crypto.randomUUID(),
-          processed: processedBlob,
-          original,
-          template: locked,
-          paper: singleMode ? "single" : "a4",
-          state: "waiting",
-        });
-        paperRearm.current.captured();
-        quadTracker.current.reset();
-        setLiveLocks([false, false, false, false]);
-        setLiveCorners([null, null, null, null]);
-        stable.current = 0;
-        setProgress(0);
-        setCaptureHint("รับภาพแล้ว ✓ · ยกใบเดิมออกก่อนวางใบถัดไป");
-        paintQueue();
-        void drainQueue();
+        committed = enqueueCapture(
+          sourceFrame,
+          rectified,
+          locked,
+          singleMode,
+          still?.originalBlob,
+        );
       } else {
         committed = true;
+        playCaptureFeedback();
         await accept(sourceFrame, rectified, locked);
       }
     } catch (e) {
@@ -878,7 +958,9 @@ export function Scanner({ examId }: { examId?: string }) {
     const current = epoch.current;
     fired.current = true;
     setCapturing(true);
-    let canvas: HTMLCanvasElement;
+    let canvas: HTMLCanvasElement | undefined;
+    let processed: HTMLCanvasElement | undefined;
+    let committed = false;
     let photo: boolean;
     let originalBlob: Blob | undefined;
     const rectifyAndVerify = async (
@@ -916,7 +998,6 @@ export function Scanner({ examId }: { examId?: string }) {
       if (!mounted.current || current !== epoch.current) return;
       if (automatic) {
         const locked = templateRef.current!;
-        let processed: HTMLCanvasElement;
         if (photo) {
           try {
             const detected = await detector.current!.detect(canvas);
@@ -965,40 +1046,26 @@ export function Scanner({ examId }: { examId?: string }) {
         setEngineName(detector.current!.engine);
         setStatus("ready");
         setFromCamera(true);
-        if (continuousRef.current) {
-          const processedBlob = await compressScanBlob(processed, 1800);
-          const original = originalBlob ?? (await retainCaptureBlob(canvas));
-          if (
-            !mounted.current ||
-            current !== epoch.current ||
-            !isCurrentWorkspace()
-          )
-            return;
-          queue.current.push({
-            id: crypto.randomUUID(),
-            processed: processedBlob,
-            original,
-            template: locked,
-            paper: singleRef.current ? "single" : "a4",
-            state: "waiting",
-          });
-          paperRearm.current.captured();
-          quadTracker.current.reset();
-          stable.current = 0;
-          setProgress(0);
-          setCaptureHint("รับภาพแล้ว · ยกใบเดิมออกก่อนวางใบถัดไป");
-          paintQueue();
-          void drainQueue();
-          fired.current = false;
-          canvas.width = canvas.height = processed.width = processed.height = 0;
-        } else await accept(canvas, processed, locked);
+        if (continuousRef.current)
+          committed = enqueueCapture(
+            canvas,
+            processed,
+            locked,
+            singleRef.current,
+            originalBlob,
+          );
+        else {
+          committed = true;
+          playCaptureFeedback();
+          await accept(canvas, processed, locked);
+        }
       } else {
         setFromCamera(true);
+        committed = true;
         await accept(canvas);
       }
     } catch (e) {
       if (!mounted.current || current !== epoch.current) return;
-      fired.current = false;
       stable.current = 0;
       setProgress(0);
       setStatus("unstable");
@@ -1011,7 +1078,14 @@ export function Scanner({ examId }: { examId?: string }) {
       if (!automatic)
         setError(e instanceof Error ? e.message : "ถ่ายภาพไม่ได้ กรุณาลองใหม่");
     } finally {
-      if (mounted.current) setCapturing(false);
+      if (!committed) {
+        if (canvas) canvas.width = canvas.height = 0;
+        if (processed) processed.width = processed.height = 0;
+      }
+      if (current === epoch.current) {
+        fired.current = false;
+        if (mounted.current) setCapturing(false);
+      }
     }
   }
   async function start() {
@@ -1043,7 +1117,7 @@ export function Scanner({ examId }: { examId?: string }) {
     setLiveLocks([false, false, false, false]);
     setLiveCorners([null, null, null, null]);
     setCaptureHint("วางจุดดำทั้ง 4 มุมให้อยู่ในกรอบมุมจอ");
-    paperRearm.current.reset();
+    setWaitingForNextPaper(continuousRef.current && paperRearm.current.blocked);
     quadTracker.current.reset();
     setFromCamera(true);
     setDuplicate(false);
@@ -1086,6 +1160,15 @@ export function Scanner({ examId }: { examId?: string }) {
         /* Optional continuous focus hint. */
       }
       stream.current = media;
+      videoTrack?.addEventListener(
+        "ended",
+        () => {
+          if (stream.current !== media || cameraEpoch !== epoch.current) return;
+          stop();
+          setError("กล้องหยุดทำงาน กดเปิดกล้องเพื่อสแกนต่อ");
+        },
+        { once: true },
+      );
       setLive(true);
       if (video.current) {
         video.current.srcObject = media;
@@ -1145,17 +1228,14 @@ export function Scanner({ examId }: { examId?: string }) {
             // Paper removal re-arming: requires markers absent across 3 frames.
             const paperPresent = fiducials.count > 0;
             if (!paperPresent) triedStillForPaper.current = false;
-            if (
-              continuousRef.current &&
-              !paperRearm.current.observe(paperPresent)
-            ) {
-              setLiveLocks([false, false, false, false]);
-              setLiveCorners([null, null, null, null]);
+            const wasWaiting =
+              continuousRef.current && paperRearm.current.blocked;
+            if (wasWaiting && !paperRearm.current.observe(paperPresent)) {
               setStatus("ready");
-              setCaptureHint("รับภาพแล้ว ✓ · ยกใบเดิมออกก่อนวางใบถัดไป");
-              setProgress(0);
+              setCaptureHint("รับภาพแล้ว · ยกใบเดิมออกเพื่อสแกนต่อ");
               return;
             }
+            if (wasWaiting) setWaitingForNextPaper(false);
 
             setLiveLocks(fiducials.locked);
             setLiveCorners(fiducials.corners);
@@ -1459,6 +1539,15 @@ export function Scanner({ examId }: { examId?: string }) {
     .join(" ");
   const sourceUrl = useCanvasUrl(source),
     cropUrl = useCanvasUrl(crop);
+  const queueFailed = queueView.some((job) => job.state === "failed");
+  const queueFull = queueView.length >= SCAN_QUEUE_LIMIT;
+  const liveHint = capturing
+    ? "กำลังจับภาพ…"
+    : continuous && queueFailed
+      ? "พักรับภาพ · แก้รายการที่ส่งไม่สำเร็จ"
+      : continuous && queueFull
+        ? "คิวเต็ม · รอบันทึกภาพ"
+        : captureHint;
   const liveViewfinder = fiducialTargetZones(
     dimensions.width,
     dimensions.height,
@@ -1542,6 +1631,7 @@ export function Scanner({ examId }: { examId?: string }) {
               setContinuous(e.target.checked);
               continuousRef.current = e.target.checked;
               paperRearm.current.reset();
+              setWaitingForNextPaper(false);
             }}
           />
           สแกนต่อเนื่อง
@@ -1810,8 +1900,17 @@ export function Scanner({ examId }: { examId?: string }) {
           {live && (
             <div className={`camera-status camera-${status}`} role="status">
               <span aria-hidden="true" />
-              {capturing ? "กำลังจับภาพ…" : captureHint}
+              {liveHint}
             </div>
+          )}
+          {live && continuous && waitingForNextPaper && (
+            <button
+              className="btn btn-camera-primary camera-next-paper"
+              disabled={capturing || queueFull || queueFailed}
+              onClick={readyForNextPaper}
+            >
+              รับใบถัดไป <ArrowRight size={16} />
+            </button>
           )}
         </div>
         {source && !crop && (
@@ -1935,7 +2034,8 @@ export function Scanner({ examId }: { examId?: string }) {
       {(queueView.length > 0 || savedCount > 0) && (
         <div className="scan-batch-status" aria-live="polite">
           <span>
-            บันทึกแล้ว {savedCount} ใบ · รอส่ง {queueView.length} ภาพ
+            บันทึกแล้ว {savedCount} ใบ
+            {queueView.length > 0 ? ` · รอบันทึก ${queueView.length} ภาพ` : ""}
           </span>
           {queueView[0]?.state === "failed" && (
             <div className="scan-batch-recovery">
@@ -1943,9 +2043,14 @@ export function Scanner({ examId }: { examId?: string }) {
               <button
                 className="btn btn-secondary"
                 onClick={() => {
-                  queue.current[0].state = "waiting";
-                  paintQueue();
-                  void drainQueue();
+                  const job = queue.current[0];
+                  if (job?.state !== "failed") return;
+                  if (job.files) {
+                    job.state = "waiting";
+                    job.message = undefined;
+                    paintQueue();
+                    void drainQueue();
+                  } else schedulePreparation(job);
                 }}
               >
                 ลองส่งอีกครั้ง
@@ -1957,9 +2062,6 @@ export function Scanner({ examId }: { examId?: string }) {
                 ตรวจภาพ
               </button>
             </div>
-          )}
-          {queueView.length > 0 && (
-            <small>ภาพรอส่งอยู่ในหน้านี้ กรุณาอย่าปิดหน้า</small>
           )}
         </div>
       )}

@@ -2,8 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
-  ArrowRight,
-  ClipboardCheck,
+  Image as ImageIcon,
   Search,
   History,
   Pencil,
@@ -11,9 +10,14 @@ import {
   RefreshCw,
   Maximize2,
   Minimize2,
+  Save,
+  Trash2,
+  Check,
+  X,
+  CircleHelp,
+  ChevronDown,
 } from "lucide-react";
 import { useWorkspace } from "@/components/layout/workspace-provider";
-import { SheetPreview } from "@/components/omr/omr-sheet-preview";
 import {
   Badge,
   EmptyState,
@@ -25,16 +29,20 @@ import { WorkspaceTabs } from "@/components/ui/workspace-tabs";
 import { thaiChoices, choices, type Choice } from "@/types/exam";
 import { gradeExam, canVerify } from "@/lib/grading/grade-exam";
 import { effectiveAnswers } from "@/lib/grading/recalculate";
-import { resolveGeometry } from "@/lib/omr/generate-template";
 import {
   defaultReviewReason,
+  REVIEW_BATCH_LIMIT,
   type StoredReview,
   type LockedScanTemplate,
   type ConfirmationCandidate,
+  type ReviewDraftInput,
+  type ReviewDraftOutcome,
 } from "@/types/scan";
 import type { Exam } from "@/types/exam";
+import type { AnswerState } from "@/types/result";
 import { studentFullName } from "@/types/student";
 import { useReviewPage } from "./use-review-data";
+import { ScannedImageViewer } from "./scanned-image-viewer";
 type RosterOption = {
   student_code: string;
   full_name: string;
@@ -42,10 +50,32 @@ type RosterOption = {
   number: number | null;
 };
 type Media = {
-  original: string | null;
   processed: string;
   template: Pick<LockedScanTemplate, "layout_json" | "omr_json">;
 };
+type ReviewDraft = {
+  requestId: string;
+  revision: number;
+  name: string;
+  corrections: Record<number, Choice | null>;
+  identity?: Pick<RosterOption, "student_code" | "full_name" | "number">;
+  confirm: boolean;
+};
+const reviewIssues: Record<string, string> = {
+  STALE_REVIEW: "ผลถูกแก้ไขจากที่อื่น เปิดผลล่าสุดก่อนนำฉบับร่างไปใช้",
+  IDENTITY_REQUIRED: "ระบุนักเรียนก่อนยืนยันคะแนน",
+  UNRESOLVED_ANSWERS: "ตรวจข้อที่อ่านไม่ชัดก่อนยืนยันคะแนน",
+  DUPLICATE_SCAN: "มีผลสแกนของนักเรียนคนนี้ในชุดสอบแล้ว",
+  STUDENT_NOT_IN_EXAM: "รหัสนี้ไม่อยู่ในรายชื่อของชุดสอบ",
+  INVALID_CORRECTION: "พบคำตอบที่ไม่ตรงกับชุดสอบ",
+  RESULT_LOCKED: "ผลนี้ยืนยันหรือนำออกจากคิวแล้ว",
+  EXAM_NOT_FOUND: "ไม่พบชุดสอบนี้",
+  EXAM_DELETING: "ชุดสอบนี้กำลังลบ",
+  SCAN_NOT_FOUND: "ไม่พบใบนี้ในพื้นที่ทำงาน",
+};
+function isUnclear(state: AnswerState) {
+  return state === "ambiguous" || state === "unreadable";
+}
 export function ReviewCenter({
   examId,
   initialItemId,
@@ -72,24 +102,32 @@ export function ReviewCenter({
     [showAll, setShowAll] = useState(true),
     [focusAnswers, setFocusAnswers] = useState(false),
     [highlight, setHighlight] = useState<number | undefined>(),
-    [highlightId, setHighlightId] = useState(false);
-  const [dialog, setDialog] = useState<
-      "correct" | "identify" | "reject" | "confirm" | null
-    >(null),
-    [question, setQuestion] = useState(1),
-    [choice, setChoice] = useState<Choice | null>(null);
-  const [reason, setReason] = useState(""),
-    [studentCode, setStudentCode] = useState(""),
+    [highlightId, setHighlightId] = useState(false),
+    [zoom, setZoom] = useState(false),
+    [showMarks, setShowMarks] = useState(true);
+  const [dialog, setDialog] = useState<"identify" | "reject" | "blank" | null>(
+    null,
+  );
+  const dialogTrigger = useRef<HTMLElement>(null);
+  const [studentCode, setStudentCode] = useState(""),
     [rosterQuery, setRosterQuery] = useState(""),
-    [examRoster, setExamRoster] = useState<RosterOption[]>([]),
-    [rosterLoading, setRosterLoading] = useState(false),
-    [savingQuestion, setSavingQuestion] = useState<number | null>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
-  const [history, setHistory] = useState(false),
-    [media, setMedia] = useState<Media | null>(null),
-    [mediaId, setMediaId] = useState(""),
-    [mediaError, setMediaError] = useState("");
+  const [frozenRoster, setFrozenRoster] = useState<{
+    key: string;
+    students: RosterOption[];
+  }>();
+  const [drafts, setDrafts] = useState<Record<string, ReviewDraft>>({});
+  const [issues, setIssues] = useState<
+    Record<string, { name: string; reason: string }>
+  >({});
+  const [saveMessage, setSaveMessage] = useState("");
+  const [history, setHistory] = useState(false);
+  const [media, setMedia] = useState<{
+    id: string;
+    data?: Media;
+    error?: string;
+  }>();
   const [refreshImage, setRefreshImage] = useState(0);
   const [queuePage, setQueuePage] = useState(0);
   const [batchOpen, setBatchOpen] = useState(false);
@@ -117,8 +155,26 @@ export function ReviewCenter({
       `${r.studentCode} ${r.name}`.includes(query),
   );
   const items = mode === "connected" ? (remote.data?.items ?? []) : demoItems;
+  const draftList = Object.entries(drafts);
+  const draftCount = draftList.length;
+  const correctionCount = draftList.reduce(
+    (sum, [, draft]) => sum + Object.keys(draft.corrections).length,
+    0,
+  );
+  const confirmationCount = draftList.filter(
+    ([, draft]) => draft.confirm,
+  ).length;
+  useEffect(() => {
+    if (!draftCount) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [draftCount]);
   async function previewConfirmation() {
-    if (readOnly || busy || !items.length) return;
+    if (readOnly || busy || draftCount || !items.length) return;
     setBusy(true);
     setError("");
     setBatchMessage("");
@@ -246,13 +302,16 @@ export function ReviewCenter({
       setBusy(false);
     }
   }
-  const chosen = items.find((r) => r.id === activeId) ?? items[0];
+  const chosenId =
+    activeId && (drafts[activeId] || issues[activeId])
+      ? activeId
+      : (items.find((r) => r.id === activeId) ?? items[0])?.id;
   const item =
     mode === "connected"
-      ? detail && detail.review.id === chosen?.id
+      ? detail && detail.review.id === chosenId
         ? detail.review
         : undefined
-      : demoItems.find((r) => r.id === chosen?.id);
+      : reviews.find((r) => r.id === chosenId);
   const exam =
     mode === "connected"
       ? item
@@ -261,7 +320,6 @@ export function ReviewCenter({
       : item
         ? getExamVersion(item.examId, item.examVersion)
         : undefined;
-  const chosenId = chosen?.id;
   useEffect(() => {
     if (mode !== "connected" || !chosenId) return;
     let active = true;
@@ -290,108 +348,112 @@ export function ReviewCenter({
       controller.abort();
     };
   }, [chosenId, mode, request, reviewRevision]);
-  const stored = item as StoredReview | undefined,
-    answers = item ? effectiveAnswers(item) : [],
-    grade = exam ? gradeExam(exam, answers) : null;
-  const unresolved = answers.filter(
-    (a) => a.state === "ambiguous" || a.state === "unreadable",
-  );
+  const stored =
+    mode === "connected" ? (item as StoredReview | undefined) : undefined;
+  const draft = chosenId ? drafts[chosenId] : undefined;
+  const issue = chosenId ? issues[chosenId] : undefined;
+  const displayCode = draft?.identity?.student_code ?? item?.studentCode;
+  const displayName = draft?.identity?.full_name ?? item?.name;
+  const answers = item
+    ? effectiveAnswers({
+        ...item,
+        corrections: { ...item.corrections, ...draft?.corrections },
+      })
+    : [];
+  const grade = exam ? gradeExam(exam, answers) : null;
+  const unresolved = answers.filter((a) => isUnclear(a.state));
   const visible = showAll
     ? answers
-    : answers.filter((a) => a.state !== "valid");
+    : answers.filter((a) => isUnclear(a.state) || a.state === "multiple");
   useEffect(() => {
-    if (!item || mode !== "connected") return;
-    let active = true;
+    if (!chosenId || mode !== "connected") return;
     const controller = new AbortController();
-    const load = async () => {
-      // Explicit DELETE command retires only legacy originals. Owners viewing
-      // another teacher's work never run this write. Processed proof survives.
-      if (!readOnly && stored?.originalPath && !retired.current.has(item.id)) {
-        retired.current.add(item.id);
-        try {
-          const cleanup = await request(
-            "/api/scan-records",
-            {
-              method: "DELETE",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ scanId: item.id }),
-              signal: controller.signal,
-            },
-            true,
-          );
-          if (!cleanup.ok && active)
-            notify(
-              "ภาพตรวจและคะแนนยังอยู่ แต่ลบภาพต้นฉบับยังไม่สำเร็จ ลองเปิดรายการนี้ใหม่",
-            );
-        } catch {
-          /* Reading retained evidence must still work when cleanup fails. */
-        }
-      }
-      return request(`/api/scan-records?media=${item.id}`, {
-        signal: controller.signal,
-      });
-    };
-    load()
+    request(`/api/scan-records?media=${encodeURIComponent(chosenId)}`, {
+      signal: controller.signal,
+    })
       .then(async (response) => {
         const body = await response.json();
         if (!response.ok)
           throw new Error(body.error?.messageTh ?? "โหลดภาพไม่ได้");
-        if (active) {
-          setMedia(body.data);
-          setMediaId(item.id);
-          setMediaError("");
-        }
+        if (!controller.signal.aborted)
+          setMedia({ id: chosenId, data: body.data });
       })
       .catch((e) => {
-        if (active)
-          setMediaError(e instanceof Error ? e.message : "โหลดภาพไม่ได้");
+        if (!controller.signal.aborted)
+          setMedia({
+            id: chosenId,
+            error: e instanceof Error ? e.message : "โหลดภาพไม่ได้",
+          });
       });
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [
-    item,
-    mode,
-    request,
-    refreshImage,
-    readOnly,
-    stored?.originalPath,
-    notify,
-  ]);
-  const idDigits = stored?.idObservations?.length === 5
-    ? [...stored.idObservations].sort((a, b) => a.digit - b.digit)
-    : [];
+    return () => controller.abort();
+  }, [chosenId, mode, request, refreshImage]);
+  useEffect(() => {
+    if (
+      !chosenId ||
+      !stored?.originalPath ||
+      readOnly ||
+      retired.current.has(chosenId)
+    )
+      return;
+    // Legacy cleanup can run while the retained evidence loads.
+    retired.current.add(chosenId);
+    const controller = new AbortController();
+    request(
+      "/api/scan-records",
+      {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scanId: chosenId }),
+        signal: controller.signal,
+      },
+      true,
+    )
+      .then((response) => {
+        if (!response.ok) throw new Error();
+      })
+      .catch(() => {
+        retired.current.delete(chosenId);
+        if (!controller.signal.aborted)
+          notify("ลบภาพต้นฉบับไม่สำเร็จ ภาพตรวจยังเปิดดูได้");
+      });
+    return () => controller.abort();
+  }, [chosenId, notify, readOnly, refreshImage, request, stored?.originalPath]);
+  const idDigits =
+    stored?.idObservations?.length === 5
+      ? [...stored.idObservations].sort((a, b) => a.digit - b.digit)
+      : [];
   const partialCode = idDigits.map((d) =>
     d.state === "valid" && d.value !== null ? String(d.value) : null,
   );
+  const rosterExamId = item?.examId;
+  const rosterVersion = item?.examVersion;
+  const rosterKey = `${rosterExamId ?? ""}:${rosterVersion ?? ""}`;
+  const rosterLoading = mode === "connected" && frozenRoster?.key !== rosterKey;
+  const examRoster =
+    mode === "connected"
+      ? rosterLoading
+        ? []
+        : (frozenRoster?.students ?? [])
+      : dialog !== "identify"
+        ? []
+        : students
+            .filter(
+              (s) => s.active !== false && s.classroom_name === exam?.classroom,
+            )
+            .map((s) => ({
+              student_code: s.student_code,
+              full_name: s.full_name ?? studentFullName(s),
+              classroom_name: s.classroom_name,
+              number: s.number,
+            }));
   useEffect(() => {
-    if (dialog !== "identify" || !item || !exam) return;
-    if (mode !== "connected") {
-      setExamRoster(
-        students
-          .filter(
-            (s) => s.active !== false && s.classroom_name === exam.classroom,
-          )
-          .sort((a, b) => a.student_code.localeCompare(b.student_code))
-          .map((s) => ({
-            student_code: s.student_code,
-            full_name: s.full_name ?? studentFullName(s),
-            classroom_name: s.classroom_name,
-            number: s.number,
-          })),
-      );
-      setRosterLoading(false);
-      return;
-    }
-    let active = true;
+    if (dialog !== "identify" || mode !== "connected" || !rosterExamId) return;
     const controller = new AbortController();
-    setRosterLoading(true);
     request(
       `/api/scan-records?${new URLSearchParams({
         view: "exam_roster",
-        examId: item.examId,
-        version: String(item.examVersion),
+        examId: rosterExamId,
+        version: String(rosterVersion),
       })}`,
       { signal: controller.signal },
     )
@@ -399,280 +461,359 @@ export function ReviewCenter({
         const body = await r.json();
         if (!r.ok)
           throw new Error(body.error?.messageTh ?? "โหลดรายชื่อไม่สำเร็จ");
-        if (active) setExamRoster(body.data.students ?? []);
+        if (!controller.signal.aborted)
+          setFrozenRoster({
+            key: rosterKey,
+            students: body.data.students ?? [],
+          });
       })
       .catch(() => {
-        if (active && !controller.signal.aborted) setExamRoster([]);
-      })
-      .finally(() => {
-        if (active) setRosterLoading(false);
+        if (!controller.signal.aborted)
+          setFrozenRoster({ key: rosterKey, students: [] });
       });
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [dialog, item, exam, mode, request, students]);
-  async function quickCorrect(q: number, nextChoice: Choice | null) {
-    if (!item || !exam || readOnly || busy || item.status !== "needs_review")
-      return;
-    const auditReason = defaultReviewReason("correct");
-    setBusy(true);
-    setSavingQuestion(q);
+    return () => controller.abort();
+  }, [dialog, mode, request, rosterExamId, rosterKey, rosterVersion]);
+  const confirmed = item?.status === "verified";
+  const canEdit = Boolean(
+    item?.status === "needs_review" && exam && !readOnly && !busy,
+  );
+  const canConfirm = Boolean(
+    canEdit &&
+    displayCode &&
+    exam &&
+    canVerify(answers, exam.questionCount, exam.choiceCount),
+  );
+  const staleDraft = Boolean(
+    draft && stored && draft.revision !== stored.revision,
+  );
+  const currentMedia = media?.id === chosenId ? media : undefined;
+
+  function openScan(id: string) {
+    setActiveId(id);
+    setHighlight(undefined);
+    setHighlightId(false);
+    setZoom(false);
+    setFocusAnswers(false);
+    setPane("image");
     setError("");
+  }
+  function openDialog(kind: NonNullable<typeof dialog>, trigger: HTMLElement) {
+    dialogTrigger.current = trigger;
+    setError("");
+    setDialog(kind);
+  }
+
+  function changeDraft(
+    change: Partial<
+      Pick<ReviewDraft, "corrections" | "identity" | "confirm" | "revision">
+    >,
+  ) {
+    if (!item || !canEdit) return;
+    const requestId = crypto.randomUUID();
+    setSaveMessage("");
+    setError("");
+    setDrafts((current) => {
+      const previous = current[item.id] ?? {
+        revision: stored?.revision ?? 1,
+        name: item.name,
+        corrections: {},
+        confirm: false,
+      };
+      const updated: ReviewDraft = { ...previous, ...change, requestId };
+      const next = { ...current };
+      if (
+        Object.keys(updated.corrections).length ||
+        updated.identity ||
+        updated.confirm
+      )
+        next[item.id] = updated;
+      else delete next[item.id];
+      return next;
+    });
+  }
+
+  function stageCorrections(
+    changes: { question: number; choice: Choice | null }[],
+  ) {
+    if (!item || !canEdit) return;
+    const baseline = effectiveAnswers(item);
+    const corrections = { ...draft?.corrections };
+    for (const change of changes) {
+      const previous = baseline.find((a) => a.question === change.question);
+      if (!previous) continue;
+      if (
+        previous.choice === change.choice &&
+        previous.state === (change.choice === null ? "blank" : "valid")
+      )
+        delete corrections[change.question];
+      else corrections[change.question] = change.choice;
+    }
+    changeDraft({ corrections });
+  }
+
+  function removeDraft(id: string) {
+    setDrafts((state) => {
+      const updated = { ...state };
+      delete updated[id];
+      return updated;
+    });
+    setIssues((state) => {
+      const updated = { ...state };
+      delete updated[id];
+      return updated;
+    });
+  }
+
+  async function reviewPatch<T>(body: object): Promise<T> {
+    const response = await request(
+      "/api/scan-records",
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      true,
+    );
+    const parsed = await response.json();
+    if (!response.ok)
+      throw new Error(parsed.error?.messageTh ?? "บันทึกไม่สำเร็จ");
+    return parsed.data as T;
+  }
+
+  async function saveDrafts() {
+    if (readOnly || busy || !draftCount) return;
+    setBusy(true);
+    setError("");
+    setSaveMessage("");
+    const commands: ReviewDraftInput[] = draftList.map(([scanId, entry]) => ({
+      scanId,
+      revision: entry.revision,
+      requestId: entry.requestId,
+      studentCode: entry.identity?.student_code,
+      corrections: Object.entries(entry.corrections).map(
+        ([question, choice]) => ({ question: Number(question), choice }),
+      ),
+      confirm: entry.confirm,
+    }));
+    const outcomes: ReviewDraftOutcome[] = [];
     try {
       if (mode === "connected") {
-        const response = await request(
-          "/api/scan-records",
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              scanId: item.id,
-              revision: stored?.revision,
-              action: "correct",
-              question: q,
-              choice: nextChoice,
-              reason: auditReason,
-            }),
-          },
-          true,
-        );
-        const body = await response.json();
-        if (!response.ok) {
-          await refreshReviews();
-          throw new Error(body.error?.messageTh ?? "บันทึกไม่สำเร็จ");
-        }
-        await refreshReviews();
+        for (
+          let start = 0;
+          start < commands.length;
+          start += REVIEW_BATCH_LIMIT
+        )
+          outcomes.push(
+            ...(await reviewPatch<ReviewDraftOutcome[]>({
+              action: "save_reviews",
+              items: commands.slice(start, start + REVIEW_BATCH_LIMIT),
+            })),
+          );
       } else if (mode === "demo") {
         setReviews(
-          reviews.map((r) =>
-            r.id !== item.id
-              ? r
-              : {
-                  ...r,
-                  corrections: { ...r.corrections, [q]: nextChoice },
-                  resolved: [...new Set([...r.resolved, q])],
-                  audit: [
-                    ...r.audit,
-                    {
-                      at: new Date().toISOString(),
-                      reason: auditReason,
-                      question: q,
-                      before:
-                        answers.find((a) => a.question === q)?.choice ?? null,
-                      after: nextChoice,
-                    },
-                  ],
-                },
-          ),
-        );
-      } else throw new Error("ยังไม่ได้เชื่อมต่อระบบ");
-      const label =
-        nextChoice === null
-          ? "ไม่ตอบ"
-          : thaiChoices[choices.indexOf(nextChoice)];
-      notify(`บันทึกข้อ ${q} เป็น ${label} แล้ว`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "บันทึกไม่สำเร็จ");
-    } finally {
-      setBusy(false);
-      setSavingQuestion(null);
-    }
-  }
-  async function mutate() {
-    if (!item || !exam || !dialog || readOnly) return;
-    const effectiveReason =
-      dialog === "reject"
-        ? reason.trim()
-        : reason.trim() || defaultReviewReason(dialog);
-    setBusy(true);
-    setError("");
-    try {
-      if (mode === "connected") {
-        const response = await request(
-          "/api/scan-records",
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              scanId: item.id,
-              revision: stored?.revision,
-              action: dialog,
-              reason: effectiveReason,
-              ...(dialog === "correct" ? { question, choice } : {}),
-              ...(dialog === "identify" ? { studentCode } : {}),
-            }),
-          },
-          true,
-        );
-        const body = await response.json();
-        if (!response.ok) {
-          await refreshReviews();
-          throw new Error(body.error?.messageTh ?? "บันทึกไม่สำเร็จ");
-        }
-        await refreshReviews();
-      } else if (mode === "demo") {
-        const matchedStudent =
-          dialog === "identify"
-            ? examRoster.find((s) => s.student_code === studentCode)
-            : undefined;
-        setReviews(
-          reviews.map((r) =>
-            r.id !== item.id
-              ? r
-              : dialog === "correct"
-                ? {
-                    ...r,
-                    corrections: { ...r.corrections, [question]: choice },
-                    resolved: [...new Set([...r.resolved, question])],
-                    audit: [
-                      ...r.audit,
-                      {
-                        at: new Date().toISOString(),
-                        reason: effectiveReason,
-                        question,
-                        before:
-                          answers.find((a) => a.question === question)
-                            ?.choice ?? null,
-                        after: choice,
-                      },
-                    ],
-                  }
-                : dialog === "identify"
-                  ? {
-                      ...r,
-                      studentCode,
-                      name: matchedStudent?.full_name ?? r.name,
-                      classroom: matchedStudent?.classroom_name ?? r.classroom,
-                    }
-                  : dialog === "confirm"
-                    ? { ...r, status: "verified" }
-                    : dialog === "reject"
-                      ? { ...r, status: "voided" }
-                      : r,
-          ),
-        );
-      } else throw new Error("ยังไม่ได้เชื่อมต่อระบบ");
-      setDialog(null);
-      setReason("");
-      notify(
-        dialog === "confirm"
-          ? "ยืนยันคะแนนแล้ว"
-          : dialog === "reject"
-            ? "ปฏิเสธภาพสแกนแล้ว"
-            : dialog === "identify"
-              ? "ระบุตัวนักเรียนแล้ว"
-              : "บันทึกการแก้ไขแล้ว",
-      );
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "บันทึกไม่สำเร็จ");
-    } finally {
-      setBusy(false);
-    }
-  }
-  const confirmed = item?.status === "verified",
-    canConfirm = Boolean(
-      item?.studentCode &&
-      exam &&
-      canVerify(answers, exam.questionCount, exam.choiceCount) &&
-      !readOnly,
-    );
-  const image = () => {
-    if (!item || !exam) return null;
-    if (mode === "demo")
-      return (
-        <SheetPreview
-          layout={getLayout(exam)}
-          single
-          marked={item.rawAnswers}
-          highlight={highlight}
-        />
-      );
-    if (mediaError)
-      return (
-        <Notice tone="error">
-          {mediaError}
-          <button
-            className="text-button"
-            onClick={() => setRefreshImage((v) => v + 1)}
-          >
-            โหลดภาพใหม่
-          </button>
-        </Notice>
-      );
-    if (mediaId !== item.id || !media)
-      return (
-        <div className="loading-state" role="status">
-          กำลังโหลดภาพ…
-        </div>
-      );
-    const geometry = resolveGeometry(media.template.layout_json);
-    const twoUpPage =
-      stored?.paper === "a4" && geometry.sheetsPerPage === 2;
-    const width = twoUpPage ? geometry.paperWidth : geometry.sheetWidth;
-    const height = geometry.sheetHeight;
-    const offset = twoUpPage ? (stored?.slot ?? 0) * geometry.sheetWidth : 0;
-    const bubbles = media.template.omr_json.centersMm.answers.filter(
-      (b) => b.question === highlight,
-    );
-    const idBox = {
-      x: offset + geometry.idStart.x - geometry.bubbleRadius - 2,
-      y: geometry.idStart.y - geometry.bubbleRadius - 2,
-      width: 4 * geometry.idStepX + (geometry.bubbleRadius + 2) * 2,
-      height: 9 * geometry.idStepY + (geometry.bubbleRadius + 2) * 2,
-    };
-    return (
-      <div className="scan-proof">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          role="img"
-          aria-label={
-            highlightId
-              ? "ภาพสแกนและตำแหน่งรหัสนักเรียน"
-              : highlight
-                ? `ภาพสแกนและตำแหน่งคำตอบข้อ ${highlight}`
-                : "ภาพที่ใช้ตรวจคำตอบ"
-          }
-        >
-          <image
-            href={media.processed}
-            x={0}
-            y={0}
-            width={width}
-            height={height}
-            preserveAspectRatio="none"
-            onError={() =>
-              setMediaError("ภาพหมดอายุหรือโหลดไม่สำเร็จ กดโหลดภาพใหม่")
+          reviews.map((row) => {
+            const entry = drafts[row.id];
+            if (!entry) return row;
+            if (row.status !== "needs_review") {
+              outcomes.push({
+                scanId: row.id,
+                saved: false,
+                confirmed: false,
+                reason: "RESULT_LOCKED",
+              });
+              return row;
             }
-          />
-          {highlightId && (
-            <rect
-              x={idBox.x}
-              y={idBox.y}
-              width={idBox.width}
-              height={idBox.height}
-              rx={1.5}
-              fill="none"
-              stroke="#e89508"
-              strokeWidth={0.9}
-            />
-          )}
-          {highlight &&
-            bubbles.map((b) => (
-              <circle
-                key={b.option}
-                cx={b.x + offset}
-                cy={b.y}
-                r={2.8}
-                fill="none"
-                stroke="#e89508"
-                strokeWidth={0.6}
-              />
-            ))}
-        </svg>
-      </div>
-    );
-  };
+            if (
+              entry.identity &&
+              reviews.some(
+                (other) =>
+                  other.id !== row.id &&
+                  other.examId === row.examId &&
+                  other.studentCode === entry.identity?.student_code &&
+                  other.status !== "voided",
+              )
+            ) {
+              outcomes.push({
+                scanId: row.id,
+                saved: false,
+                confirmed: false,
+                reason: "DUPLICATE_SCAN",
+              });
+              return row;
+            }
+            const baseline = effectiveAnswers(row);
+            const version = getExamVersion(row.examId, row.examVersion);
+            const changes = Object.entries(entry.corrections).map(
+              ([question, choice]) => ({
+                question: Number(question),
+                choice,
+              }),
+            );
+            const updated = {
+              ...row,
+              studentCode: entry.identity?.student_code ?? row.studentCode,
+              name: entry.identity?.full_name ?? row.name,
+              number: entry.identity ? entry.identity.number : row.number,
+              corrections: { ...row.corrections, ...entry.corrections },
+              resolved: [
+                ...new Set([
+                  ...row.resolved,
+                  ...changes.map((edit) => edit.question),
+                ]),
+              ],
+              audit: [
+                ...row.audit,
+                ...changes.map((edit) => ({
+                  at: new Date().toISOString(),
+                  question: edit.question,
+                  reason: defaultReviewReason("correct"),
+                  before:
+                    baseline.find((a) => a.question === edit.question)
+                      ?.choice ?? null,
+                  after: edit.choice,
+                })),
+              ],
+            };
+            const confirmationIssue = entry.confirm
+              ? !updated.studentCode
+                ? "IDENTITY_REQUIRED"
+                : !version ||
+                    !canVerify(
+                      effectiveAnswers(updated),
+                      version.questionCount,
+                      version.choiceCount,
+                    )
+                  ? "UNRESOLVED_ANSWERS"
+                  : undefined
+              : undefined;
+            const confirmed = entry.confirm && !confirmationIssue;
+            outcomes.push({
+              scanId: row.id,
+              saved: Boolean(changes.length || entry.identity || confirmed),
+              confirmed,
+              reason: confirmationIssue,
+            });
+            return { ...updated, status: confirmed ? "verified" : row.status };
+          }),
+        );
+      } else throw new Error("ยังไม่ได้เชื่อมต่อระบบ");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "บันทึกไม่สำเร็จ กดลองใหม่");
+    } finally {
+      if (outcomes.length) {
+        setDrafts((current) => {
+          const next = { ...current };
+          for (const outcome of outcomes)
+            if (outcome.saved) delete next[outcome.scanId];
+          return next;
+        });
+        setIssues((current) => {
+          const next = { ...current };
+          for (const outcome of outcomes) {
+            if (outcome.reason || !outcome.saved)
+              next[outcome.scanId] = {
+                name:
+                  drafts[outcome.scanId]?.identity?.full_name ??
+                  drafts[outcome.scanId]?.name ??
+                  "กระดาษคำตอบ",
+                reason:
+                  reviewIssues[outcome.reason ?? ""] ??
+                  "ตรวจรายการนี้แล้วลองบันทึกใหม่",
+              };
+            else delete next[outcome.scanId];
+          }
+          return next;
+        });
+        const saved = outcomes.filter((outcome) => outcome.saved).length;
+        const confirmed = outcomes.filter(
+          (outcome) => outcome.confirmed,
+        ).length;
+        setSaveMessage(
+          "บันทึกแล้ว " +
+            saved +
+            " ใบ" +
+            (confirmed ? " · ยืนยันคะแนน " + confirmed + " ใบ" : ""),
+        );
+        if (mode === "connected") {
+          try {
+            await refreshReviews();
+          } catch {
+            setError("บันทึกเสร็จแล้ว แต่โหลดรายการล่าสุดไม่ได้ กดลองใหม่");
+          }
+        }
+      }
+      setBusy(false);
+    }
+  }
+
+  async function applyDialog() {
+    if (!item || !exam || !dialog || !canEdit) return;
+    if (dialog === "identify") {
+      const identity = examRoster.find(
+        (entry) => entry.student_code === studentCode,
+      );
+      if (
+        !identity &&
+        (mode === "demo" || (!rosterLoading && examRoster.length))
+      ) {
+        setError("ไม่พบรหัสนักเรียนนี้ในรายชื่อของชุดสอบ");
+        return;
+      }
+      changeDraft({
+        identity:
+          studentCode === item.studentCode
+            ? undefined
+            : {
+                student_code: studentCode,
+                full_name: identity?.full_name ?? "รอตรวจรหัส",
+                number: identity?.number ?? null,
+              },
+      });
+      setDialog(null);
+      return;
+    }
+    if (dialog === "blank") {
+      stageCorrections(
+        answers.map(({ question }) => ({ question, choice: null })),
+      );
+      setDialog(null);
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      if (mode === "connected") {
+        await reviewPatch({
+          scanId: item.id,
+          revision: stored?.revision,
+          action: "reject",
+        });
+        void refreshReviews().catch(() =>
+          setError("นำภาพออกจากคิวแล้ว แต่โหลดรายการล่าสุดไม่ได้ กดลองใหม่"),
+        );
+      } else
+        setReviews(
+          reviews.map((r) =>
+            r.id === item.id ? { ...r, status: "voided" } : r,
+          ),
+        );
+      removeDraft(item.id);
+      setDialog(null);
+      notify("นำภาพออกจากคิวตรวจแล้ว");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "นำภาพออกจากคิวไม่สำเร็จ");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function showImage(question?: number, idArea = false) {
+    setHighlight(question);
+    setHighlightId(idArea);
+    setZoom(Boolean(question || idArea));
+    setFocusAnswers(false);
+    setPane("image");
+  }
   return (
     <div
       className="task-workspace review-task"
@@ -688,6 +829,7 @@ export function ReviewCenter({
               disabled={
                 readOnly ||
                 busy ||
+                draftCount > 0 ||
                 filter !== "needs_review" ||
                 !items.length ||
                 remote.loading
@@ -696,8 +838,13 @@ export function ReviewCenter({
             >
               ยืนยันหลายรายการ
             </button>
-            <Link href="/scan" className="btn btn-secondary">
-              สแกนเพิ่ม <ArrowRight size={16} />
+            <Link
+              href="/scan"
+              className="btn btn-secondary review-scan-link"
+              aria-label="สแกนเพิ่ม"
+              title="สแกนเพิ่ม"
+            >
+              <ScanLine size={17} /> <span>สแกนเพิ่ม</span>
             </Link>
           </>
         }
@@ -735,13 +882,12 @@ export function ReviewCenter({
           <span className="sr-only">เลือกกระดาษคำตอบ</span>
           <select
             aria-label="เลือกกระดาษคำตอบ"
-            value={chosen?.id ?? ""}
-            onChange={(e) => {
-              setActiveId(e.target.value);
-              setHighlight(undefined);
-              setHighlightId(false);
-            }}
+            value={chosenId ?? ""}
+            onChange={(e) => openScan(e.target.value)}
           >
+            {chosenId && !items.some((r) => r.id === chosenId) && (
+              <option value={chosenId}>{displayName ?? "กระดาษคำตอบ"}</option>
+            )}
             {items.map((r) => (
               <option key={r.id} value={r.id}>
                 {r.studentCode || "รอตรวจรหัส"} · {r.name}
@@ -763,6 +909,36 @@ export function ReviewCenter({
         ]}
       />
       {error && !dialog && <Notice tone="error">{error}</Notice>}
+      {Object.keys(issues).length > 0 && (
+        <details className="review-save-issues">
+          <summary>ต้องตรวจอีก {Object.keys(issues).length} ใบ</summary>
+          <ul>
+            {Object.entries(issues).map(([id, entry]) => (
+              <li key={id}>
+                <button
+                  className="text-button"
+                  onClick={() => {
+                    openScan(id);
+                    setPane("answers");
+                  }}
+                >
+                  {entry.name}
+                </button>
+                <span>{entry.reason}</span>
+                {drafts[id] && (
+                  <button
+                    className="text-button"
+                    onClick={() => removeDraft(id)}
+                    disabled={busy}
+                  >
+                    ทิ้งฉบับร่าง
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {(remote.error || detailError) && (
         <Notice tone="error">
           {remote.error || detailError}
@@ -813,13 +989,9 @@ export function ReviewCenter({
               {items.map((r) => (
                 <button
                   key={r.id}
-                  className={chosen?.id === r.id ? "active" : ""}
-                  onClick={() => {
-                    setActiveId(r.id);
-                    setHighlight(undefined);
-                    setHighlightId(false);
-                    setPane("answers");
-                  }}
+                  className={chosenId === r.id ? "active" : ""}
+                  aria-current={chosenId === r.id ? "true" : undefined}
+                  onClick={() => openScan(r.id)}
                 >
                   <div>
                     <strong>{r.name}</strong>
@@ -827,7 +999,11 @@ export function ReviewCenter({
                       {r.studentCode || "รอตรวจรหัส"} · {r.classroom}
                     </span>
                     <small>
-                      {r.status === "verified" ? "ยืนยันแล้ว" : r.reason}
+                      {drafts[r.id]
+                        ? "รอบันทึก"
+                        : r.status === "verified"
+                          ? "ยืนยันแล้ว"
+                          : r.reason}
                     </small>
                   </div>
                 </button>
@@ -868,20 +1044,97 @@ export function ReviewCenter({
             <>
               <section className="review-image-panel" data-work-pane="image">
                 <div className="image-toolbar">
-                  <span>ภาพที่ใช้ตรวจคำตอบ</span>
+                  <strong>
+                    {highlight
+                      ? `ข้อ ${highlight}`
+                      : highlightId
+                        ? "รหัสนักเรียน"
+                        : "ภาพกระดาษคำตอบ"}
+                  </strong>
+                  <div className="review-image-actions">
+                    <button
+                      className="icon-button"
+                      aria-label={zoom ? "ดูทั้งใบ" : "ขยายภาพ"}
+                      title={zoom ? "ดูทั้งใบ" : "ขยายภาพ"}
+                      aria-pressed={zoom}
+                      onClick={() => {
+                        if (zoom) {
+                          setHighlight(undefined);
+                          setHighlightId(false);
+                        }
+                        setZoom(!zoom);
+                      }}
+                    >
+                      {zoom ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+                    </button>
+                    {mode === "connected" && (
+                      <button
+                        className="icon-button"
+                        aria-label="โหลดภาพใหม่"
+                        title="โหลดภาพใหม่"
+                        onClick={() => {
+                          setMedia(undefined);
+                          retired.current.delete(item.id);
+                          setRefreshImage((v) => v + 1);
+                        }}
+                      >
+                        <RefreshCw size={16} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="review-legend">
+                  <span className="review-mark-key">
+                    <Check size={14} /> เฉลย
+                  </span>
+                  <span className="review-mark-wrong">
+                    <X size={14} /> ฝนผิด
+                  </span>
+                  <span className="review-mark-check">
+                    <CircleHelp size={14} /> ควรตรวจ
+                  </span>
                   <button
-                    className="icon-button"
-                    aria-label="โหลดภาพใหม่"
-                    onClick={() => {
-                      setMediaError("");
-                      if (item) retired.current.delete(item.id);
-                      setRefreshImage((v) => v + 1);
-                    }}
+                    className="text-button"
+                    aria-pressed={showMarks}
+                    onClick={() => setShowMarks(!showMarks)}
                   >
-                    <RefreshCw size={16} />
+                    {showMarks ? "ซ่อนจุดสี" : "แสดงจุดสี"}
                   </button>
                 </div>
-                <div className="review-paper-view">{image()}</div>
+                <div className="review-paper-view">
+                  {currentMedia?.error ? (
+                    <Notice tone="error">{currentMedia.error}</Notice>
+                  ) : mode === "demo" || currentMedia?.data ? (
+                    <ScannedImageViewer
+                      layout={
+                        currentMedia?.data?.template.layout_json ??
+                        getLayout(exam)
+                      }
+                      centers={
+                        currentMedia?.data?.template.omr_json.centersMm.answers
+                      }
+                      source={currentMedia?.data?.processed}
+                      rawAnswers={item.rawAnswers}
+                      answerKey={exam.answerKey}
+                      slot={stored?.slot ?? 0}
+                      twoUp={stored?.paper === "a4"}
+                      highlight={highlight}
+                      highlightId={highlightId}
+                      zoom={zoom}
+                      marks={showMarks}
+                      onError={() =>
+                        setMedia({
+                          id: item.id,
+                          error: "ภาพหมดอายุหรือโหลดไม่สำเร็จ กดโหลดภาพใหม่",
+                        })
+                      }
+                    />
+                  ) : (
+                    <div className="loading-state" role="status">
+                      กำลังโหลดภาพ…
+                    </div>
+                  )}
+                </div>
                 {mode === "demo" && (
                   <small className="image-footer">ภาพสังเคราะห์</small>
                 )}
@@ -889,15 +1142,51 @@ export function ReviewCenter({
               <section className="panel review-detail" data-work-pane="answers">
                 <div className="student-match">
                   <div>
-                    <strong>{item.name}</strong>
+                    <button
+                      className="review-student-name"
+                      onClick={() => showImage()}
+                    >
+                      {displayName} <ImageIcon size={15} aria-hidden="true" />
+                    </button>
                     <p>
-                      {item.studentCode || "ยังไม่ระบุนักเรียน"} ·{" "}
-                      {item.classroom}
+                      {displayCode || "ยังไม่ระบุนักเรียน"} · {item.classroom}
                     </p>
                   </div>
-                  <Badge tone={confirmed ? "green" : "amber"}>
-                    {confirmed ? "ยืนยันแล้ว" : "รอยืนยัน"}
+                  <Badge
+                    tone={
+                      confirmed
+                        ? "green"
+                        : item.status === "voided"
+                          ? "red"
+                          : draft
+                            ? "blue"
+                            : "amber"
+                    }
+                  >
+                    {confirmed
+                      ? "ยืนยันแล้ว"
+                      : item.status === "voided"
+                        ? "นำออกแล้ว"
+                        : draft
+                          ? "รอบันทึก"
+                          : "รอยืนยัน"}
                   </Badge>
+                  {Boolean(displayCode) &&
+                    item.status === "needs_review" &&
+                    !readOnly && (
+                      <button
+                        className="icon-button"
+                        aria-label="แก้รหัสนักเรียน"
+                        disabled={!canEdit}
+                        onClick={(event) => {
+                          setStudentCode(displayCode ?? "");
+                          setRosterQuery("");
+                          openDialog("identify", event.currentTarget);
+                        }}
+                      >
+                        <Pencil size={16} />
+                      </button>
+                    )}
                   <button
                     className="icon-button"
                     aria-label={`ประวัติการแก้ไข (${item.audit.length})`}
@@ -906,10 +1195,13 @@ export function ReviewCenter({
                     <History size={18} />
                   </button>
                 </div>
-                {!item.studentCode && (
+                {!displayCode && (
                   <div className="id-diagnostic-card">
                     {idDigits.length === 5 && (
-                      <div className="id-digit-strip" aria-label="ผลอ่านรหัสนักเรียนทีละหลัก">
+                      <div
+                        className="id-digit-strip"
+                        aria-label="ผลอ่านรหัสนักเรียนทีละหลัก"
+                      >
                         <span className="id-digit-label">อ่านรหัสได้:</span>
                         {idDigits.map((d) => {
                           const ok = d.state === "valid" && d.value !== null;
@@ -935,25 +1227,18 @@ export function ReviewCenter({
                     <div className="id-diagnostic-actions">
                       <button
                         className="btn btn-secondary"
-                        disabled={readOnly}
-                        onClick={() => {
+                        disabled={!canEdit}
+                        onClick={(event) => {
                           setStudentCode("");
                           setRosterQuery("");
-                          setReason("");
-                          setError("");
-                          setDialog("identify");
+                          openDialog("identify", event.currentTarget);
                         }}
                       >
                         ระบุนักเรียน
                       </button>
                       <button
                         className="btn btn-ghost"
-                        onClick={() => {
-                          setHighlight(undefined);
-                          setHighlightId(true);
-                          setFocusAnswers(false);
-                          setPane("image");
-                        }}
+                        onClick={() => showImage(undefined, true)}
                       >
                         ดูตำแหน่งรหัส
                       </button>
@@ -961,17 +1246,63 @@ export function ReviewCenter({
                   </div>
                 )}
                 <div className="answer-filter">
-                  <h2>
-                    คำตอบ <span className="muted">{visible.length} ข้อ</span>
-                  </h2>
+                  <h2>คำตอบ</h2>
                   <div>
                     <button
-                      className="btn btn-ghost"
-                      aria-pressed={showAll}
+                      className="btn btn-ghost review-filter-control"
+                      aria-pressed={!showAll}
                       onClick={() => setShowAll(!showAll)}
                     >
-                      {showAll ? "เฉพาะที่ควรตรวจ" : "แสดงทุกข้อ"}
+                      เฉพาะที่ควรตรวจ
                     </button>
+                    {item.status === "needs_review" && !readOnly && (
+                      <details className="review-blank-menu">
+                        <summary className="btn btn-ghost review-filter-control">
+                          ไม่ตอบ <ChevronDown size={15} />
+                        </summary>
+                        <div className="review-blank-options">
+                          {unresolved.length > 0 && (
+                            <button
+                              className="btn btn-ghost"
+                              disabled={!canEdit}
+                              onClick={(event) => {
+                                const menu =
+                                  event.currentTarget.closest("details");
+                                menu?.removeAttribute("open");
+                                menu?.querySelector("summary")?.focus();
+                                stageCorrections(
+                                  unresolved.map(({ question }) => ({
+                                    question,
+                                    choice: null,
+                                  })),
+                                );
+                              }}
+                            >
+                              ตั้งข้อไม่ชัดเป็นไม่ตอบ
+                            </button>
+                          )}
+                          <button
+                            className="btn btn-ghost"
+                            disabled={
+                              !canEdit ||
+                              answers.every((a) => a.state === "blank")
+                            }
+                            onClick={(event) => {
+                              const menu =
+                                event.currentTarget.closest("details");
+                              menu?.removeAttribute("open");
+                              openDialog(
+                                "blank",
+                                menu?.querySelector("summary") ??
+                                  event.currentTarget,
+                              );
+                            }}
+                          >
+                            ทั้งใบไม่ตอบ
+                          </button>
+                        </div>
+                      </details>
+                    )}
                     <button
                       className="icon-button expand-answers"
                       aria-label={
@@ -991,146 +1322,148 @@ export function ReviewCenter({
                     </button>
                   </div>
                 </div>
-                <div className="answer-review-scroll">
+                {issue && (
+                  <Notice tone="error">
+                    {issue.reason}
+                    {staleDraft && canEdit && stored && (
+                      <button
+                        className="text-button"
+                        onClick={() =>
+                          changeDraft({ revision: stored.revision })
+                        }
+                      >
+                        ใช้ฉบับร่างกับผลล่าสุด
+                      </button>
+                    )}
+                  </Notice>
+                )}
+                <div
+                  className="answer-review-scroll"
+                  role="region"
+                  aria-label="รายการคำตอบ"
+                  tabIndex={0}
+                >
                   <table className="data-table answer-review-table">
                     <thead>
                       <tr>
-                        <th>ข้อ</th>
-                        <th>อ่านได้</th>
-                        <th>เฉลย</th>
-                        <th>สถานะ</th>
-                        <th>
-                          <span className="sr-only">แก้ไข</span>
-                        </th>
+                        <th scope="col">ข้อ</th>
+                        <th scope="col">คำตอบ</th>
+                        <th scope="col">เฉลย</th>
+                        <th scope="col">สถานะ</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {visible.map((a) => (
-                        <tr
-                          key={a.question}
-                          className={
-                            a.state === "ambiguous" || a.state === "unreadable"
-                              ? "uncertain-row"
-                              : ""
-                          }
-                        >
-                          <td>
-                            <button
-                              className="question-link"
-                              onClick={() => {
-                                setHighlightId(false);
-                                setHighlight(a.question);
-                                setFocusAnswers(false);
-                                setPane("image");
-                              }}
-                              aria-label={`ดูภาพข้อ ${a.question}`}
-                            >
-                              {a.question}
-                            </button>
-                          </td>
-                          <td>
-                            {item.status === "needs_review" && !readOnly ? (
-                              <div
-                                className="inline-choice-buttons"
-                                role="group"
-                                aria-label={`เลือกคำตอบข้อ ${a.question}`}
+                      {visible.map((a) => {
+                        const key = exam.answerKey.find(
+                          (k) => k.question === a.question,
+                        )?.correct;
+                        const pending =
+                          draft?.corrections[a.question] !== undefined;
+                        const flagged =
+                          isUnclear(a.state) || a.state === "multiple";
+                        const tone = flagged
+                          ? "amber"
+                          : a.state === "blank"
+                            ? "neutral"
+                            : a.choice === key
+                              ? "green"
+                              : "red";
+                        const label =
+                          a.state === "valid"
+                            ? a.choice === key
+                              ? "ถูก"
+                              : "ผิด"
+                            : {
+                                blank: "ไม่ตอบ",
+                                multiple: "หลายวง",
+                                ambiguous: "ไม่ชัด",
+                                unreadable: "อ่านไม่ได้",
+                              }[a.state];
+                        return (
+                          <tr
+                            key={a.question}
+                            className={flagged ? "uncertain-row" : ""}
+                            data-draft={pending || undefined}
+                          >
+                            <td>
+                              <button
+                                className="question-link"
+                                onClick={() => showImage(a.question)}
+                                aria-label={`ดูภาพข้อ ${a.question}`}
                               >
-                                {choices
-                                  .slice(0, exam.choiceCount)
-                                  .map((c, i) => (
-                                    <button
-                                      key={c}
-                                      type="button"
-                                      className={
-                                        a.choice === c ? "selected" : ""
-                                      }
-                                      aria-pressed={a.choice === c}
-                                      disabled={busy}
-                                      onClick={() =>
-                                        void quickCorrect(a.question, c)
-                                      }
-                                    >
-                                      {thaiChoices[i]}
-                                    </button>
-                                  ))}
-                                <button
-                                  type="button"
-                                  className={
-                                    a.choice === null ? "selected" : ""
-                                  }
-                                  aria-pressed={a.choice === null}
-                                  aria-label={`ไม่ตอบ ข้อ ${a.question}`}
-                                  title="ไม่ตอบ"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void quickCorrect(a.question, null)
-                                  }
+                                {a.question}
+                              </button>
+                            </td>
+                            <td>
+                              {item.status === "needs_review" && !readOnly ? (
+                                <div
+                                  className="inline-choice-buttons"
+                                  role="group"
+                                  aria-label={`เลือกคำตอบข้อ ${a.question}`}
                                 >
-                                  —
-                                </button>
-                                {savingQuestion === a.question && (
-                                  <span className="sr-only">กำลังบันทึก</span>
-                                )}
-                              </div>
-                            ) : a.choice ? (
-                              thaiChoices[choices.indexOf(a.choice)]
-                            ) : (
-                              "—"
-                            )}
-                          </td>
-                          <td>
-                            {
-                              thaiChoices[
-                                choices.indexOf(
-                                  exam.answerKey.find(
-                                    (k) => k.question === a.question,
-                                  )!.correct,
-                                )
-                              ]
-                            }
-                          </td>
-                          <td>
-                            <Badge
-                              tone={
-                                item.resolved.includes(a.question)
-                                  ? "blue"
-                                  : a.state === "ambiguous" ||
-                                      a.state === "unreadable"
-                                    ? "amber"
-                                    : "neutral"
-                              }
-                            >
-                              {item.resolved.includes(a.question)
-                                ? "แก้ไขแล้ว"
-                                : {
-                                    valid: "อ่านได้",
-                                    blank: "ไม่ตอบ",
-                                    multiple: "หลายคำตอบ",
-                                    ambiguous: "ไม่ชัด",
-                                    unreadable: "อ่านไม่ได้",
-                                  }[a.state]}
-                            </Badge>
-                          </td>
-                          <td>
-                            <button
-                              className="icon-button"
-                              disabled={
-                                item.status !== "needs_review" || readOnly
-                              }
-                              aria-label={`แก้คำตอบข้อ ${a.question}`}
-                              onClick={() => {
-                                setQuestion(a.question);
-                                setChoice(a.choice);
-                                setReason("");
-                                setError("");
-                                setDialog("correct");
-                              }}
-                            >
-                              <Pencil size={15} />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                                  {choices
+                                    .slice(0, exam.choiceCount)
+                                    .map((c, i) => {
+                                      const selected =
+                                        a.state === "valid" && a.choice === c;
+                                      return (
+                                        <button
+                                          key={c}
+                                          type="button"
+                                          className={selected ? "selected" : ""}
+                                          aria-pressed={selected}
+                                          disabled={!canEdit}
+                                          onClick={() =>
+                                            stageCorrections([
+                                              {
+                                                question: a.question,
+                                                choice: c,
+                                              },
+                                            ])
+                                          }
+                                        >
+                                          {thaiChoices[i]}
+                                        </button>
+                                      );
+                                    })}
+                                  <button
+                                    type="button"
+                                    className={
+                                      a.state === "blank" ? "selected" : ""
+                                    }
+                                    aria-pressed={a.state === "blank"}
+                                    aria-label={`ไม่ตอบ ข้อ ${a.question}`}
+                                    title="ไม่ตอบ"
+                                    disabled={!canEdit}
+                                    onClick={() =>
+                                      stageCorrections([
+                                        { question: a.question, choice: null },
+                                      ])
+                                    }
+                                  >
+                                    —
+                                  </button>
+                                </div>
+                              ) : a.choice ? (
+                                thaiChoices[choices.indexOf(a.choice)]
+                              ) : (
+                                "—"
+                              )}
+                            </td>
+                            <td className="review-answer-key">
+                              {key && thaiChoices[choices.indexOf(key)]}
+                            </td>
+                            <td>
+                              <Badge tone={tone}>{label}</Badge>
+                              {pending && (
+                                <small className="review-row-draft">
+                                  รอบันทึก
+                                </small>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                   {!visible.length && (
@@ -1139,6 +1472,42 @@ export function ReviewCenter({
                     </div>
                   )}
                 </div>
+                {item.status === "needs_review" && !readOnly && (
+                  <div className="review-decision">
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={draft?.confirm ?? false}
+                        disabled={!canEdit || (!canConfirm && !draft?.confirm)}
+                        onChange={(event) =>
+                          changeDraft({ confirm: event.target.checked })
+                        }
+                      />
+                      ยืนยันคะแนนเมื่อบันทึก
+                    </label>
+                    {draft && (
+                      <button
+                        className="text-button"
+                        onClick={() => removeDraft(item.id)}
+                        disabled={busy}
+                      >
+                        ทิ้งฉบับร่าง
+                      </button>
+                    )}
+                    <button
+                      className="icon-button review-remove-scan"
+                      type="button"
+                      aria-label="ลบรูป"
+                      title="ลบรูปออกจากคิวตรวจ"
+                      disabled={!canEdit}
+                      onClick={(event) =>
+                        openDialog("reject", event.currentTarget)
+                      }
+                    >
+                      <Trash2 size={17} />
+                    </button>
+                  </div>
+                )}
               </section>
             </>
           ) : (
@@ -1149,76 +1518,55 @@ export function ReviewCenter({
           )}
         </div>
       )}
-      {item && exam && (
-        <footer className="workspace-actionbar">
-          <span>
-            {grade?.score} / {grade?.maxScore} คะแนน
-            {unresolved.length ? ` · ตรวจอีก ${unresolved.length} ข้อ` : ""}
-          </span>
-          {item.status === "needs_review" ? (
-            <div>
-              <button
-                className="btn btn-secondary"
-                disabled={readOnly || busy}
-                onClick={() => {
-                  setReason("");
-                  setDialog("reject");
-                }}
-              >
-                ปฏิเสธภาพ
-              </button>
-              <button
-                className="btn btn-primary"
-                disabled={!canConfirm || busy}
-                onClick={() => {
-                  setError("");
-                  setDialog("confirm");
-                }}
-              >
-                <ClipboardCheck size={17} />
-                ยืนยันคะแนน
-              </button>
-            </div>
-          ) : (
-            <Badge tone={confirmed ? "green" : "red"}>
-              {confirmed ? "ยืนยันแล้ว" : "ปฏิเสธแล้ว"}
-            </Badge>
+      {(draftCount > 0 || item || saveMessage) && (
+        <footer className="workspace-actionbar review-save-bar">
+          <div className="review-save-summary" aria-live="polite">
+            {saveMessage && <span>{saveMessage}</span>}
+            {draftCount > 0 && (
+              <strong>
+                รอบันทึก {draftCount} ใบ
+                {correctionCount ? ` · ${correctionCount} ข้อ` : ""}
+                {confirmationCount ? ` · ยืนยัน ${confirmationCount} ใบ` : ""}
+              </strong>
+            )}
+            {grade && !saveMessage && (
+              <span>
+                {grade.score} / {grade.maxScore} คะแนน
+                {unresolved.length ? ` · ตรวจอีก ${unresolved.length} ข้อ` : ""}
+              </span>
+            )}
+          </div>
+          {!readOnly && (filter === "needs_review" || draftCount > 0) && (
+            <button
+              className="btn btn-primary"
+              disabled={busy || !draftCount}
+              onClick={() => void saveDrafts()}
+            >
+              <Save size={16} />
+              {busy && draftCount ? "กำลังบันทึก…" : "บันทึกการแก้ไข"}
+            </button>
           )}
         </footer>
       )}
       <Modal
         open={dialog !== null}
         onOpenChange={(open) => !open && !busy && setDialog(null)}
+        returnFocusRef={dialogTrigger}
         title={
-          dialog === "correct"
-            ? `แก้คำตอบข้อ ${question}`
-            : dialog === "identify"
-              ? "ระบุนักเรียน"
-              : dialog === "reject"
-                ? "ปฏิเสธภาพสแกน"
-                : "ยืนยันคะแนน"
+          dialog === "identify"
+            ? "ระบุนักเรียน"
+            : dialog === "blank"
+              ? "ตั้งทั้งใบเป็นไม่ตอบ"
+              : "ลบรูปออกจากคิวตรวจ"
+        }
+        description={
+          dialog === "blank"
+            ? "ทุกข้อในใบนี้จะได้ 0 คะแนนเมื่อบันทึกการแก้ไข"
+            : dialog === "reject"
+              ? `ยืนยันนำภาพของ ${displayName ?? "รายการนี้"} ออกจากคิวตรวจ`
+              : undefined
         }
       >
-        {dialog === "correct" && (
-          <div className="choice-buttons large">
-            {choices.slice(0, exam?.choiceCount ?? 4).map((c, i) => (
-              <button
-                key={c}
-                className={choice === c ? "selected" : ""}
-                aria-pressed={choice === c}
-                onClick={() => setChoice(c)}
-              >
-                {thaiChoices[i]}
-              </button>
-            ))}
-            <button
-              className={choice === null ? "selected" : ""}
-              onClick={() => setChoice(null)}
-            >
-              ไม่ตอบ
-            </button>
-          </div>
-        )}
         {dialog === "identify" && (
           <div className="identify-picker">
             <label>
@@ -1256,8 +1604,7 @@ export function ReviewCenter({
                   .sort((a, b) => {
                     const scoreMatch = (code: string) =>
                       partialCode.reduce(
-                        (sum, d, idx) =>
-                          sum + (d && code[idx] === d ? 1 : 0),
+                        (sum, d, idx) => sum + (d && code[idx] === d ? 1 : 0),
                         0,
                       );
                     return (
@@ -1289,24 +1636,6 @@ export function ReviewCenter({
             </div>
           </div>
         )}
-        {dialog === "confirm" ? (
-          <p>
-            {item?.name} · {item?.studentCode}
-            <br />
-            คะแนน {grade?.score} / {grade?.maxScore} · เมื่อตรวจครบแล้วจึงยืนยัน
-          </p>
-        ) : dialog === "reject" ? (
-          <label>
-            เหตุผล
-            <textarea
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              rows={3}
-              maxLength={500}
-              required
-            />
-          </label>
-        ) : null}
         {error && <Notice tone="error">{error}</Notice>}
         <div className="dialog-actions">
           <button
@@ -1317,20 +1646,24 @@ export function ReviewCenter({
             ยกเลิก
           </button>
           <button
-            className="btn btn-primary"
+            className={
+              dialog === "reject" ? "btn btn-danger" : "btn btn-primary"
+            }
             disabled={
               busy ||
               readOnly ||
-              (dialog === "reject" && reason.trim().length < 3) ||
-              (dialog === "identify" && studentCode.length !== 5)
+              (dialog === "identify" &&
+                (studentCode.length !== 5 || rosterLoading))
             }
-            onClick={() => void mutate()}
+            onClick={() => void applyDialog()}
           >
             {busy
-              ? "กำลังบันทึก…"
-              : dialog === "confirm"
-                ? "ยืนยันคะแนน"
-                : "บันทึก"}
+              ? "กำลังดำเนินการ…"
+              : dialog === "identify"
+                ? "เลือกนักเรียน"
+                : dialog === "blank"
+                  ? "ตั้งเป็นไม่ตอบ"
+                  : "ยืนยันลบรูป"}
           </button>
         </div>
       </Modal>
