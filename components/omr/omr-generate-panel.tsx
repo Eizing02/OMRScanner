@@ -9,15 +9,10 @@ import {
   ZoomIn,
   ZoomOut,
   LockKeyhole,
-  Type,
   ImagePlus,
-  Grid2X2,
-  ScanQrCode,
   ShieldCheck,
   SlidersHorizontal,
-  Layers,
   Eye,
-  LayoutTemplate,
   RotateCcw,
 } from "lucide-react";
 import { useWorkspace } from "@/components/layout/workspace-provider";
@@ -70,7 +65,6 @@ function DesignerEditor({ examId }: { examId: string }) {
   const [selection, setSelection] = useState("heading");
   const [zoom, setZoom] = useState(80);
   const [guides, setGuides] = useState(true);
-  const [tab, setTab] = useState("elements");
   const [pane, setPane] = useState("preview");
   const [confirmStructure, setConfirmStructure] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -294,75 +288,7 @@ function DesignerEditor({ examId }: { examId: string }) {
       />
       {saveError && <Notice tone="error">{saveError}</Notice>}
       {readOnly && <Notice>อ่านอย่างเดียว</Notice>}
-      <div className="designer-workspace">
-        <aside className="designer-tools">
-          <div className="tool-tabs">
-            <button
-              className={tab === "elements" ? "active" : ""}
-              onClick={() => setTab("elements")}
-            >
-              <Layers size={18} />
-              องค์ประกอบ
-            </button>
-            <button
-              className={tab === "templates" ? "active" : ""}
-              onClick={() => setTab("templates")}
-            >
-              <LayoutTemplate size={18} />
-              แม่แบบ
-            </button>
-          </div>
-          {tab === "templates" ? (
-            <div className="template-option">
-              <Grid2X2 size={30} />
-              <strong>จัดกระดาษอัตโนมัติ</strong>
-              <span>A4 · สูงสุด 60 ข้อ</span>
-              <Badge tone="blue">รุ่นอ้างอิง</Badge>
-              <p className="small muted">
-                เริ่มจาก 2 ใบซ้าย–ขวา และใช้ A4 แนวตั้งเต็มใบเมื่อพื้นที่ไม่พอ
-              </p>
-            </div>
-          ) : (
-            <>
-              <div className="tool-section">
-                <h2>ข้อมูลบนกระดาษ</h2>
-                {[
-                  { id: "heading", icon: Type, label: "โรงเรียนและหัวข้อสอบ" },
-                  { id: "logo", icon: ImagePlus, label: "โลโก้โรงเรียน" },
-                  { id: "fields", icon: Type, label: "ช่องข้อมูลนักเรียน" },
-                  { id: "notes", icon: Type, label: "คำชี้แจง" },
-                ].map((item) => (
-                  <button
-                    key={item.id}
-                    className={`element-button ${selection === item.id ? "active" : ""}`}
-                    onClick={() => setSelection(item.id)}
-                  >
-                    <item.icon size={18} />
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-              <div className="tool-section">
-                <h2>พื้นที่สำหรับสแกน</h2>
-                {[
-                  { id: "answers", icon: Grid2X2, label: "ช่องฝนคำตอบ" },
-                  { id: "id", icon: Grid2X2, label: "รหัสนักเรียน 5 หลัก" },
-                  { id: "qr", icon: ScanQrCode, label: "QR และจุดจัดแนว" },
-                ].map((item) => (
-                  <button
-                    key={item.id}
-                    className={`element-button ${selection === item.id ? "active" : ""}`}
-                    onClick={() => setSelection(item.id)}
-                  >
-                    <item.icon size={18} />
-                    {item.label}
-                    <LockKeyhole size={13} />
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-        </aside>
+      <div className="designer-workspace designer-two-col">
         <section className="canvas-workarea" data-work-pane="preview">
           <div className="canvas-toolbar">
             <div className="toolbar-group">
@@ -517,7 +443,7 @@ function DesignerEditor({ examId }: { examId: string }) {
         <aside className="properties-panel" data-work-pane="properties">
           <div className="properties-title">
             <SlidersHorizontal size={18} />
-            <h2>คุณสมบัติ</h2>
+            <h2>ตั้งค่ากระดาษ</h2>
             <select
               className="property-section-select"
               aria-label="ส่วนที่ต้องการแก้ไข"
@@ -529,6 +455,25 @@ function DesignerEditor({ examId }: { examId: string }) {
               <option value="notes">คำชี้แจง</option>
               <option value="fields">ข้อมูลนักเรียน</option>
             </select>
+          </div>
+          <div className="property-pills" role="tablist" aria-label="หมวดตั้งค่ากระดาษ">
+            {[
+              { id: "heading", label: "หัวกระดาษ" },
+              { id: "logo", label: "โลโก้" },
+              { id: "notes", label: "คำชี้แจง" },
+              { id: "fields", label: "นักเรียน" },
+            ].map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={selection === item.id}
+                className={selection === item.id ? "active" : ""}
+                onClick={() => setSelection(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
           <div className="property-content">
             {selection === "heading" ? (

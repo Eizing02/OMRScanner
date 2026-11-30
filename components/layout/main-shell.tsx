@@ -10,39 +10,29 @@ import {
   ClipboardCheck,
   FileBarChart2,
   Settings,
-  ChevronDown,
-  Bell,
-  PanelLeftClose,
   Menu,
   X,
   School,
-  FileCheck2,
   ArrowUpRight,
   FlaskConical,
 } from "lucide-react";
 import { useWorkspace } from "./workspace-provider";
 import { useAuth } from "./auth-provider";
-import { Notice, Modal } from "@/components/ui/primitives";
+import { Notice } from "@/components/ui/primitives";
 import { AppLogo } from "./app-logo";
 const nav = [
   { href: "/dashboard", title: "ภาพรวม", icon: LayoutDashboard },
   { href: "/exams", title: "คลังชุดสอบ", icon: BookOpen },
-  { href: "/students", title: "นักเรียนและห้องเรียน", icon: Users },
-  {
-    href: "/exams/demo-math/omr-generate",
-    title: "ออกแบบกระดาษคำตอบ",
-    icon: FileCheck2,
-  },
-  { href: "/scan", title: "สแกนกระดาษคำตอบ", icon: ScanLine },
-  { href: "/review", title: "ศูนย์ตรวจสอบ", icon: ClipboardCheck },
-  { href: "/export", title: "ผลสอบและรายงาน", icon: FileBarChart2 },
+  { href: "/students", title: "นักเรียน", icon: Users },
+  { href: "/scan", title: "สแกน", icon: ScanLine },
+  { href: "/review", title: "ตรวจผล", icon: ClipboardCheck },
+  { href: "/export", title: "ผลสอบ", icon: FileBarChart2 },
 ];
 export function MainShell({ children }: { children: ReactNode }) {
   const path = usePathname();
   const [mobileNav, setMobileNav] = useState(false);
-  const [notifications, setNotifications] = useState(false);
   const main = useRef<HTMLElement>(null);
-  const { mode, error, loading, reviewCount, exams, branding, notify } =
+  const { mode, error, loading, reviewCount, branding, notify } =
     useWorkspace();
   const auth = useAuth();
   useEffect(() => {
@@ -179,32 +169,23 @@ export function MainShell({ children }: { children: ReactNode }) {
           </span>
         </div>
         <nav aria-label="เมนูหลัก">
-          {nav.map((item, i) => {
+          {nav.map((item) => {
             const active =
               item.href === "/exams"
                 ? path === "/exams" ||
-                  path.includes("answer-key") ||
-                  path === "/exams/new"
-                : item.title === "ออกแบบกระดาษคำตอบ"
-                  ? path.includes("omr-generate") || path.endsWith("/print")
-                  : path.startsWith(item.href);
+                  path.startsWith("/exams/")
+                : path.startsWith(item.href);
             return (
               <Link
                 onClick={() => setMobileNav(false)}
-                href={
-                  item.title === "ออกแบบกระดาษคำตอบ"
-                    ? exams[0]
-                      ? `/exams/${exams[0].id}/omr-generate`
-                      : "/exams"
-                    : item.href
-                }
+                href={item.href}
                 className={`nav-item ${active ? "active" : ""}`}
-                key={item.title}
+                key={item.href}
                 aria-current={active ? "page" : undefined}
               >
-                <item.icon size={20} />
+                <item.icon size={19} />
                 <span>{item.title}</span>
-                {i === 5 && pending > 0 && (
+                {item.href === "/review" && pending > 0 && (
                   <span className="nav-count">{pending}</span>
                 )}
               </Link>
@@ -249,36 +230,14 @@ export function MainShell({ children }: { children: ReactNode }) {
           >
             <Menu size={22} />
           </button>
-          <span className="desktop-only header-mark">
-            <PanelLeftClose size={19} />
-          </span>
           <div className="breadcrumb">
-            พื้นที่ทำงาน <span>/</span>
             <strong>{title}</strong>
           </div>
           <div className="header-right">
-            <label className="term-select">
-              <span className="sr-only">ภาคเรียน</span>
-              <select
-                value={branding.settings?.term ?? 1}
-                onChange={() => undefined}
-                aria-label="ภาคเรียนเริ่มต้น เปลี่ยนได้ในการตั้งค่า"
-              >
-                <option value={branding.settings?.term ?? 1}>
-                  ภาคเรียนที่ {branding.settings?.term ?? 1} /{" "}
-                  {branding.settings?.academicYear ?? 2569}
-                </option>
-              </select>
-              <ChevronDown size={14} />
-            </label>
-            <button
-              className="icon-button notification-button"
-              aria-label="การแจ้งเตือน"
-              onClick={() => setNotifications(true)}
-            >
-              <Bell size={20} />
-              {pending > 0 && <i />}
-            </button>
+            <span className="header-term-pill">
+              เทอม {branding.settings?.term ?? 1} /{" "}
+              {branding.settings?.academicYear ?? 2569}
+            </span>
           </div>
         </header>
         {mode === "demo" && (
@@ -330,39 +289,17 @@ export function MainShell({ children }: { children: ReactNode }) {
         </main>
       </div>
       <nav className="mobile-bottom-nav" aria-label="เมนูด่วนบนมือถือ">
-        {[nav[0], nav[1], nav[4], nav[5]].map((item) => (
+        {[nav[0], nav[1], nav[3], nav[4]].map((item) => (
           <Link
             key={item.href}
             href={item.href}
             className={path.startsWith(item.href) ? "active" : ""}
           >
             <item.icon size={20} />
-            <span>
-              {item.title.replace("กระดาษคำตอบ", "").replace("ศูนย์", "")}
-            </span>
+            <span>{item.title}</span>
           </Link>
         ))}
       </nav>
-      <Modal
-        open={notifications}
-        onOpenChange={setNotifications}
-        title="การแจ้งเตือน"
-      >
-        <p>
-          {pending
-            ? `มี ${pending} รายการที่ต้องตรวจสอบ`
-            : "ไม่มีรายการแจ้งเตือนใหม่"}
-        </p>
-        {pending > 0 && (
-          <Link
-            className="btn btn-primary"
-            href="/review"
-            onClick={() => setNotifications(false)}
-          >
-            เปิดศูนย์ตรวจสอบ
-          </Link>
-        )}
-      </Modal>
     </div>
   );
 }

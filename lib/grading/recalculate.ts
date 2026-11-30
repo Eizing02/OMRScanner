@@ -1,6 +1,39 @@
 import type { ReviewItem } from "@/types/result";
 import type { Exam } from "@/types/exam";
+import type { ScoreAnswerDetail } from "@/types/export";
 import { gradeExam } from "./grade-exam";
+
+const thaiChoiceMap: Record<string, string> = {
+  A: "ก",
+  B: "ข",
+  C: "ค",
+  D: "ง",
+  E: "จ",
+};
+
+export function choiceToThai(choice: string | null | undefined): string {
+  if (!choice) return "-";
+  return thaiChoiceMap[choice.toUpperCase()] ?? choice;
+}
+
+export function scoreAnswerDetails(
+  item: ReviewItem,
+  exam: Exam,
+): ScoreAnswerDetail[] {
+  const grade = gradeExam(exam, effectiveAnswers(item));
+  const keyByQuestion = new Map(exam.answerKey.map((k) => [k.question, k]));
+  return grade.evaluations.map((ev) => {
+    const key = keyByQuestion.get(ev.question);
+    return {
+      question: ev.question,
+      studentChoice: ev.choice,
+      correctChoice: key?.correct ?? "A",
+      state: ev.state,
+      awarded: ev.awarded,
+      maxPoints: key?.points ?? 1,
+    };
+  });
+}
 export function effectiveAnswers(item: ReviewItem) {
   return item.rawAnswers.map((a) =>
     Object.prototype.hasOwnProperty.call(item.corrections, a.question)

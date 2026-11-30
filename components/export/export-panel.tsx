@@ -8,9 +8,10 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { useWorkspace } from "@/components/layout/workspace-provider";
-import { scoreRow } from "@/lib/grading/recalculate";
+import { scoreAnswerDetails, scoreRow } from "@/lib/grading/recalculate";
 import {
   scoreExportFormats,
+  type ScoreAnswerDetail,
   type ScoreExportFormat,
   type ScoreExportRow,
   type ScoreReportDetails,
@@ -106,6 +107,7 @@ export function Results({ initialExamId }: { initialExamId?: string } = {}) {
     setError("");
     try {
       let exportRows: ScoreExportRow[];
+      let exportDetails: ScoreAnswerDetail[][] | undefined;
       if (mode === "connected") {
         const response = await request(
           "/api/export",
@@ -124,15 +126,20 @@ export function Results({ initialExamId }: { initialExamId?: string } = {}) {
         if (!response.ok)
           throw new Error(body.error?.messageTh ?? "ส่งออกไม่สำเร็จ");
         exportRows = body.data.rows;
-      } else if (mode === "demo")
-        exportRows = demoItems
-          .filter(
-            (r) =>
-              r.status === "verified" &&
-              (!individualId || r.id === individualId),
-          )
-          .map((r) => scoreRow(r, getExamVersion(r.examId, r.examVersion)!));
-      else throw new Error("ยังไม่ได้เชื่อมต่อระบบ");
+        exportDetails = body.data.answerDetails;
+      } else if (mode === "demo") {
+        const target = demoItems.filter(
+          (r) =>
+            r.status === "verified" &&
+            (!individualId || r.id === individualId),
+        );
+        exportRows = target.map((r) =>
+          scoreRow(r, getExamVersion(r.examId, r.examVersion)!),
+        );
+        exportDetails = target.map((r) =>
+          scoreAnswerDetails(r, getExamVersion(r.examId, r.examVersion)!),
+        );
+      } else throw new Error("ยังไม่ได้เชื่อมต่อระบบ");
       if (!isCurrentWorkspace()) return;
       const report: ScoreReportDetails = {
         school: branding.school,
@@ -141,6 +148,8 @@ export function Results({ initialExamId }: { initialExamId?: string } = {}) {
         classroom: selected.classroom,
         term: selected.term,
         year: selected.year,
+        passingPercent: selected.passingPercent,
+        logo: branding.image_url,
       };
       let file: Blob;
       let name = "ผลคะแนน";
@@ -152,6 +161,8 @@ export function Results({ initialExamId }: { initialExamId?: string } = {}) {
             exportRows,
             report,
             Boolean(individualId),
+            exportDetails,
+            (url, init) => request(url, init, false),
           );
           name = individualId ? "ผลคะแนนรายบุคคล" : "รายงานคะแนน";
           break;

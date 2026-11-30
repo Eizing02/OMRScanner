@@ -263,7 +263,7 @@ export function ExamLibrary() {
             <Search size={18} />
             <input
               aria-label="ค้นหาชุดสอบ"
-              placeholder="ค้นหาชื่อชุดสอบ วิชา หรือห้องเรียน"
+              placeholder="ค้นหาชุดสอบ..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -377,8 +377,7 @@ export function ExamLibrary() {
                   </td>
                   <td>{exam.classroom}</td>
                   <td>
-                    <span>เวอร์ชัน {exam.version}</span>
-                    <small>2 ใบต่อแผ่น หรือเต็ม A4 แนวตั้ง</small>
+                    <span className="tabular">v.{exam.version}</span>
                   </td>
                   <td>
                     {exam.deleting && <Badge tone="red">กำลังลบ</Badge>}

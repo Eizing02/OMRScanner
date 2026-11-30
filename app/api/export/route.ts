@@ -7,7 +7,7 @@ import {
   ApiError,
 } from "@/lib/supabase/api";
 import { scanDatabaseError } from "@/lib/omr/scan-errors";
-import { scoreRow } from "@/lib/grading/recalculate";
+import { scoreAnswerDetails, scoreRow } from "@/lib/grading/recalculate";
 import type { ReviewItem } from "@/types/result";
 import type { Exam } from "@/types/exam";
 import { scoreExportFormats } from "@/types/export";
@@ -61,7 +61,7 @@ export async function POST(request: Request) {
         "ส่งออกได้ไม่เกิน 500 คนต่อชุดสอบ กรุณาแบ่งชุดรายงาน",
         422,
       );
-    const rows = items.map((item) => {
+    const resolved = items.map((item) => {
       const version = versions.data.find(
         (v) => v.version_no === item.examVersion,
       );
@@ -71,12 +71,18 @@ export async function POST(request: Request) {
           "ไม่พบเฉลยเวอร์ชันที่ใช้ตรวจ",
           409,
         );
-      return scoreRow(item, {
+      const exam = {
         ...version.config_json,
         id: item.examId,
         version: version.version_no,
-      } as Exam);
+      } as Exam;
+      return {
+        row: scoreRow(item, exam),
+        details: scoreAnswerDetails(item, exam),
+      };
     });
+    const rows = resolved.map((entry) => entry.row);
+    const answerDetails = resolved.map((entry) => entry.details);
     const audit = await db.rpc("register_score_export", {
       input: {
         school_id: schoolId,
@@ -87,6 +93,7 @@ export async function POST(request: Request) {
     if (audit.error) throw scanDatabaseError(audit.error.message);
     return json({
       rows,
+      answerDetails,
       title: versions.data[0]?.config_json.title ?? "ผลคะแนน",
       jobId: audit.data,
     });

@@ -14,7 +14,6 @@ import {
 } from "lucide-react";
 import { useWorkspace } from "@/components/layout/workspace-provider";
 import { Badge, EmptyState, PageHeading } from "@/components/ui/primitives";
-import { resolveGeometry } from "@/lib/omr/generate-template";
 export const stageLabels = [
   "สร้างชุดสอบ",
   "ออกแบบ",
@@ -41,14 +40,14 @@ export function ExamRoute({ stage }: { stage: number }) {
   );
 }
 export function Dashboard() {
-  const { exams, recentReviews, reviewCount, getLayout } = useWorkspace();
+  const { exams, recentReviews, reviewCount } = useWorkspace();
   const active = exams.filter((e) => !e.archived);
   const pending = recentReviews;
   const focus = active.find((e) => e.stage === 4) ?? active[0];
   return (
     <>
       <PageHeading
-        title="ภาพรวมงานตรวจสอบ"
+        title="ภาพรวม"
         actions={
           <>
             <Link href="/scan" className="btn btn-secondary">
@@ -65,21 +64,21 @@ export function Dashboard() {
       <div className="dashboard-summary">
         <span>
           <BookOpen size={18} />
-          <strong>{active.length}</strong>ชุดสอบในพื้นที่ทำงาน
+          <strong>{active.length}</strong>ชุดสอบ
         </span>
         <span>
           <ClipboardCheck size={18} />
-          <strong>{reviewCount}</strong>รายการรอตรวจสอบ
+          <strong>{reviewCount}</strong>รอตรวจ
         </span>
         <span>
           <FileCheck2 size={18} />
           <strong>{active.filter((e) => e.stage === 5).length}</strong>
-          ชุดสอบตรวจครบแล้ว
+          ตรวจครบ
         </span>
         <span className="summary-date">
           {new Date().toLocaleDateString("th-TH", {
             day: "numeric",
-            month: "long",
+            month: "short",
             year: "numeric",
             timeZone: "Asia/Bangkok",
           })}
@@ -88,7 +87,7 @@ export function Dashboard() {
       <div className="dashboard-grid">
         <section className="panel current-exam">
           <div className="section-title">
-            <h2>ชุดสอบที่กำลังดำเนินการ</h2>
+            <h2>ชุดสอบล่าสุด</h2>
             <Link href="/exams">
               ดูทั้งหมด <ArrowUpRight size={15} />
             </Link>
@@ -97,7 +96,7 @@ export function Dashboard() {
             <>
               <div className="focus-exam-heading">
                 <span className="subject-icon">
-                  <BookOpen size={26} />
+                  <BookOpen size={24} />
                 </span>
                 <div>
                   <Badge tone="blue">
@@ -105,23 +104,21 @@ export function Dashboard() {
                   </Badge>
                   <h3>{focus.title}</h3>
                   <p>
-                    {focus.examType} · {focus.questionCount} ข้อ ·{" "}
+                    {focus.questionCount} ข้อ ·{" "}
                     {focus.answerKey.reduce((sum, key) => sum + key.points, 0)}{" "}
-                    คะแนน · กระดาษ v.
-                    {focus.version}
+                    คะแนน
                   </p>
                 </div>
                 <Badge tone={focus.stage === 4 ? "amber" : "blue"}>
                   {stageLabels[focus.stage]}
                 </Badge>
               </div>
-              <ExamRoute stage={focus.stage} />
               <div className="exam-work-detail">
                 <div>
                   <strong>
                     {focus.scanned} / {focus.students}
                   </strong>
-                  <span>กระดาษที่สแกนแล้ว</span>
+                  <span>สแกนแล้ว</span>
                   <div className="progress-track">
                     <span
                       style={{
@@ -131,8 +128,8 @@ export function Dashboard() {
                   </div>
                 </div>
                 <div>
-                  <strong>{reviewCount} รายการ</strong>
-                  <span>ต้องตรวจรอยฝนด้วยตา</span>
+                  <strong>{reviewCount} ใบ</strong>
+                  <span>รอตรวจ</span>
                 </div>
               </div>
               <div className="panel-footer">
@@ -150,15 +147,15 @@ export function Dashboard() {
                   }
                   className="btn btn-primary"
                 >
-                  {focus.stage >= 3 ? "ตรวจสอบผลต่อ" : "ออกแบบกระดาษคำตอบ"}
+                  {focus.stage >= 3 ? "ตรวจผลต่อ" : "ออกแบบกระดาษ"}
                   <ArrowRight size={17} />
                 </Link>
               </div>
             </>
           ) : (
             <EmptyState
-              title="เริ่มต้นด้วยชุดสอบแรก"
-              description="สร้างชุดสอบแรกของคุณ"
+              title="ยังไม่มีชุดสอบ"
+              description="เริ่มสร้างชุดสอบแรก"
             >
               <Link className="btn btn-primary" href="/exams/new">
                 สร้างชุดสอบ
@@ -168,15 +165,15 @@ export function Dashboard() {
         </section>
         <section className="panel priority-panel">
           <div className="section-title">
-            <h2>คิวที่ต้องตรวจ</h2>
-            <Badge tone="amber">{reviewCount} รายการ</Badge>
+            <h2>รอตรวจ</h2>
+            <Badge tone="amber">{reviewCount}</Badge>
           </div>
           {pending.length ? (
             <div className="review-quick-list">
               {pending.slice(0, 3).map((r) => (
                 <Link href={`/review?item=${r.id}`} key={r.id}>
                   <span className="paper-mini">
-                    <FileCheck2 size={25} />
+                    <FileCheck2 size={22} />
                     <i />
                   </span>
                   <div>
@@ -184,7 +181,7 @@ export function Dashboard() {
                     <span>
                       {r.studentCode} · {r.classroom}
                     </span>
-                    <small>{r.reason}</small>
+                    {r.reason && <small>{r.reason}</small>}
                   </div>
                   <ArrowRight size={16} />
                 </Link>
@@ -193,20 +190,20 @@ export function Dashboard() {
           ) : (
             <EmptyState
               title="ตรวจครบแล้ว"
-              description="ไม่มีรายการที่ต้องตรวจสอบในตอนนี้"
+              description="ไม่มีรายการค้าง"
             />
           )}
           <Link href="/review" className="btn btn-secondary full-width">
-            เปิดศูนย์ตรวจสอบ
+            เปิดหน้าตรวจผล
             <ArrowRight size={16} />
           </Link>
         </section>
       </div>
       <section className="panel recent-exams">
         <div className="section-title">
-          <h2>ทำงานต่อกับชุดสอบ</h2>
+          <h2>ชุดสอบทั้งหมด</h2>
           <Link href="/exams">
-            เปิดคลังชุดสอบ
+            ดูทั้งหมด
             <ArrowUpRight size={15} />
           </Link>
         </div>
@@ -219,13 +216,9 @@ export function Dashboard() {
               <div>
                 <Link href={`/exams/${exam.id}`}>{exam.title}</Link>
                 <p>
-                  {exam.subject} · {exam.classroom} · {exam.examType}
+                  {exam.subject} · {exam.classroom}
                 </p>
               </div>
-              <span className="desktop-only small muted">
-                v.{exam.version} ·{" "}
-                {resolveGeometry(getLayout(exam)).sheetsPerPage} ใบ / A4
-              </span>
               <Badge
                 tone={
                   exam.stage === 5
@@ -248,7 +241,7 @@ export function Dashboard() {
                 href={`/exams/${exam.id}/omr-generate`}
                 className="btn btn-secondary"
               >
-                เปิดชุดสอบ
+                เปิด
                 <ArrowRight size={15} />
               </Link>
             </div>
