@@ -17,11 +17,11 @@ import { createDocumentDetector } from "@/lib/omr/document-edge-detector";
 import {
   defaultQuad,
   validQuad,
-  motionDistance,
-  smoothQuad,
+  inferQuadSinglePaper,
+  QuadTracker,
   type Quad,
 } from "@/lib/omr/camera-geometry";
-import { readSetQr } from "@/lib/omr/scan-qr";
+import { detectBrowserSetQr } from "@/lib/omr/scan-qr";
 import { isPortraitA4Template } from "@/lib/omr/school-grid";
 import { warpCanvas } from "@/lib/omr/perspective-canvas";
 import { compressScanBlob, retainCaptureBlob } from "@/lib/omr/compress-image";
@@ -39,6 +39,7 @@ import {
   captureGeometry,
   assessPaperQuality,
   advanceCaptureStability,
+  alignCanvasMarkers,
 } from "@/lib/omr/capture-quality";
 import { Notice, Badge, PageHeading, Modal } from "@/components/ui/primitives";
 import type { LockedScanTemplate, ScanReceipt } from "@/types/scan";
@@ -149,6 +150,9 @@ export function Scanner({ examId }: { examId?: string }) {
     "loading",
   );
   const manualCorners = useRef(false);
+  const manualPaper = useRef(false);
+  const aspectVotes = useRef(0);
+  const quadTracker = useRef(new QuadTracker());
   const submitController = useRef<AbortController | null>(null);
   const displayQuad = useRef<Quad>(defaultQuad);
   const qrFrame = useRef<HTMLCanvasElement | null>(null);
@@ -378,25 +382,24 @@ export function Scanner({ examId }: { examId?: string }) {
     loadingDetector.current = pending;
     return pending;
   }
-  async function resolveQr(canvas: HTMLCanvasElement, force = false) {
+  async function resolveQr(
+    canvas: HTMLCanvasElement,
+    force = false,
+    candidateQuad?: Quad | null,
+  ) {
     if (reading.current !== null && !force) return;
     const ticket = ++qrTicket.current;
     reading.current = ticket;
     const current = epoch.current;
     setQrBusy(true);
     try {
-      const frame = (qrFrame.current ??= document.createElement("canvas")),
-        scale = Math.min(1, 1800 / Math.max(canvas.width, canvas.height));
-      frame.width = Math.round(canvas.width * scale);
-      frame.height = Math.round(canvas.height * scale);
-      const ctx = frame.getContext("2d");
-      if (!ctx) throw new Error("อ่านภาพไม่ได้");
-      ctx.drawImage(canvas, 0, 0, frame.width, frame.height);
-      const token = readSetQr({
-        ...ctx.getImageData(0, 0, frame.width, frame.height),
-        width: frame.width,
-        height: frame.height,
-      });
+      const frame = (qrFrame.current ??= document.createElement("canvas"));
+      const { token, twoUp } = await detectBrowserSetQr(
+        canvas,
+        candidateQuad,
+        singleRef.current,
+        frame,
+      );
       if (!token) {
         if (force)
           setError(
@@ -431,6 +434,10 @@ export function Scanner({ examId }: { examId?: string }) {
         setSingle(portrait);
         singleRef.current = portrait;
         stable.current = 0;
+      } else if (twoUp && !manualPaper.current && singleRef.current) {
+        setSingle(false);
+        singleRef.current = false;
+        stable.current = 0;
       }
     } catch (e) {
       if (
@@ -453,6 +460,7 @@ export function Scanner({ examId }: { examId?: string }) {
   ) {
     stop();
     epoch.current++;
+    quadTracker.current.reset();
     setTemplate(locked ?? null);
     templateRef.current = locked ?? null;
     setCrop(automaticCrop ?? null);
@@ -483,6 +491,7 @@ export function Scanner({ examId }: { examId?: string }) {
         if (found.quad && !manualCorners.current) {
           setQuad(found.quad);
           quadRef.current = found.quad;
+          if (!templateRef.current) void resolveQr(canvas, false, found.quad);
         }
       })
       .catch(() => undefined);
@@ -511,6 +520,42 @@ export function Scanner({ examId }: { examId?: string }) {
     let canvas: HTMLCanvasElement;
     let photo: boolean;
     let originalBlob: Blob | undefined;
+    const rectifyAndVerify = async (
+      sourceFrame: HTMLCanvasElement,
+      corners: Quad,
+      locked: LockedScanTemplate,
+      singlePaper: boolean,
+    ) => {
+      const geometry = captureGeometry(
+        corners,
+        sourceFrame.width,
+        sourceFrame.height,
+        singlePaper,
+        isPortraitA4Template(locked.layout_json),
+      );
+      if (geometry) throw new Error(geometry);
+      const warped = await detector.current!.warp(
+        sourceFrame,
+        corners,
+        singlePaper,
+      );
+      alignCanvasMarkers(warped, locked, singlePaper);
+      const ctx = warped.getContext("2d");
+      if (!ctx) {
+        warped.width = warped.height = 0;
+        throw new Error("อ่านภาพไม่ได้ ใช้ปุ่มถ่ายภาพได้");
+      }
+      const quality = assessPaperQuality(
+        ctx.getImageData(0, 0, warped.width, warped.height),
+        locked,
+        singlePaper,
+      );
+      if (quality) {
+        warped.width = warped.height = 0;
+        throw new Error(quality);
+      }
+      return warped;
+    };
     try {
       ({ canvas, photo, originalBlob } = await captureCameraFrame(
         v,
@@ -519,34 +564,51 @@ export function Scanner({ examId }: { examId?: string }) {
       if (!mounted.current || current !== epoch.current) return;
       if (automatic) {
         const locked = templateRef.current!;
-        let corners = quadRef.current;
+        let processed: HTMLCanvasElement;
         if (photo) {
-          const detected = await detector.current!.detect(canvas);
-          if (!detected.quad)
-            throw new Error("ภาพนิ่งจับขอบไม่ได้ ใช้ปุ่มถ่ายภาพหรือถ่ายใหม่");
-          corners = detected.quad; // Photo FOV/crop can differ from preview; never scale preview blindly.
+          try {
+            const detected = await detector.current!.detect(canvas);
+            if (!detected.quad)
+              throw new Error("ภาพนิ่งจับขอบไม่ได้ ใช้ปุ่มถ่ายภาพหรือถ่ายใหม่");
+            // Photo FOV/crop can differ from preview; never scale preview blindly.
+            processed = await rectifyAndVerify(
+              canvas,
+              detected.quad,
+              locked,
+              singleRef.current,
+            );
+          } catch (stillError) {
+            if (!v.videoWidth || !v.videoHeight || !validQuad(quadRef.current))
+              throw stillError;
+            const fallback = document.createElement("canvas");
+            fallback.width = v.videoWidth;
+            fallback.height = v.videoHeight;
+            const fctx = fallback.getContext("2d");
+            if (!fctx) throw stillError;
+            fctx.drawImage(v, 0, 0);
+            try {
+              processed = await rectifyAndVerify(
+                fallback,
+                quadRef.current,
+                locked,
+                singleRef.current,
+              );
+              canvas.width = canvas.height = 0;
+              canvas = fallback;
+              originalBlob = undefined;
+            } catch {
+              fallback.width = fallback.height = 0;
+              throw stillError;
+            }
+          }
+        } else {
+          processed = await rectifyAndVerify(
+            canvas,
+            quadRef.current,
+            locked,
+            singleRef.current,
+          );
         }
-        const geometry = captureGeometry(
-          corners,
-          canvas.width,
-          canvas.height,
-          singleRef.current,
-          isPortraitA4Template(locked.layout_json),
-        );
-        if (geometry) throw new Error(geometry);
-        const processed = await detector.current!.warp(
-          canvas,
-          corners,
-          singleRef.current,
-        );
-        const ctx = processed.getContext("2d");
-        if (!ctx) throw new Error("อ่านภาพไม่ได้ ใช้ปุ่มถ่ายภาพได้");
-        const quality = assessPaperQuality(
-          ctx.getImageData(0, 0, processed.width, processed.height),
-          locked,
-          singleRef.current,
-        );
-        if (quality) throw new Error(quality);
         if (!mounted.current || current !== epoch.current) return;
         setEngineName(detector.current!.engine);
         setStatus("ready");
@@ -569,6 +631,7 @@ export function Scanner({ examId }: { examId?: string }) {
             state: "waiting",
           });
           paperRearm.current.captured();
+          quadTracker.current.reset();
           stable.current = 0;
           setProgress(0);
           setCaptureHint("รับภาพแล้ว · ยกใบเดิมออกก่อนวางใบถัดไป");
@@ -587,7 +650,7 @@ export function Scanner({ examId }: { examId?: string }) {
       stable.current = 0;
       setProgress(0);
       setStatus("unstable");
-      nextQualityCheck.current = Date.now() + 750;
+      nextQualityCheck.current = Date.now() + 650;
       setCaptureHint(
         e instanceof Error
           ? e.message
@@ -625,6 +688,8 @@ export function Scanner({ examId }: { examId?: string }) {
     setProgress(0);
     setStatus("searching");
     paperRearm.current.reset();
+    quadTracker.current.reset();
+    aspectVotes.current = 0;
     setFromCamera(true);
     setDuplicate(false);
     setReason("");
@@ -649,6 +714,22 @@ export function Scanner({ examId }: { examId?: string }) {
         media.getTracks().forEach((t) => t.stop());
         return;
       }
+      const videoTrack = media.getVideoTracks()[0];
+      try {
+        const capabilities = videoTrack?.getCapabilities?.() as
+          { focusMode?: string[] } | undefined;
+        if (capabilities?.focusMode?.includes("continuous")) {
+          void videoTrack
+            .applyConstraints({
+              advanced: [
+                { focusMode: "continuous" } as MediaTrackConstraintSet,
+              ],
+            })
+            .catch(() => undefined);
+        }
+      } catch {
+        /* Optional continuous focus hint. */
+      }
       stream.current = media;
       setLive(true);
       if (video.current) {
@@ -662,6 +743,25 @@ export function Scanner({ examId }: { examId?: string }) {
       void ensureDetector().catch(() => undefined);
       stable.current = 0;
       let nextQr = 0;
+      const triggerLiveQr = (
+        v: HTMLVideoElement,
+        now: number,
+        candidate?: Quad | null,
+      ) => {
+        if (
+          now < nextQr ||
+          Boolean(templateRef.current) ||
+          reading.current !== null
+        )
+          return;
+        nextQr = now + 420;
+        const qr = (qrSample.current ??= document.createElement("canvas"));
+        const scale = Math.min(1, 1600 / Math.max(v.videoWidth, v.videoHeight));
+        qr.width = Math.round(v.videoWidth * scale);
+        qr.height = Math.round(v.videoHeight * scale);
+        qr.getContext("2d")?.drawImage(v, 0, 0, qr.width, qr.height);
+        void resolveQr(qr, false, candidate);
+      };
       cancelLoop.current = startCameraLoop(
         video.current!,
         async (frame, now) => {
@@ -673,24 +773,8 @@ export function Scanner({ examId }: { examId?: string }) {
               ? old
               : { width: v.videoWidth, height: v.videoHeight },
           );
-          // Stop live QR work once locked. Capture and server independently revalidate it.
-          if (
-            now >= nextQr &&
-            !templateRef.current &&
-            reading.current === null
-          ) {
-            nextQr = now + 900;
-            const qr = (qrSample.current ??= document.createElement("canvas"));
-            const scale = Math.min(
-              1,
-              1800 / Math.max(v.videoWidth, v.videoHeight),
-            );
-            qr.width = Math.round(v.videoWidth * scale);
-            qr.height = Math.round(v.videoHeight * scale);
-            qr.getContext("2d")?.drawImage(v, 0, 0, qr.width, qr.height);
-            void resolveQr(qr);
-          }
           if (!detector.current) {
+            triggerLiveQr(v, now, null);
             setCaptureHint("กำลังเตรียมจับขอบ ใช้ปุ่มถ่ายภาพได้");
             return;
           }
@@ -705,15 +789,38 @@ export function Scanner({ examId }: { examId?: string }) {
             setEngineName(detector.current.engine);
             if (!found.quad) {
               paperRearm.current.observe(false);
+            } else if (
+              continuousRef.current &&
+              !paperRearm.current.observe(true)
+            ) {
+              quadTracker.current.reset();
+              setCaptureHint("ยกใบเดิมออกจากกรอบก่อนวางใบถัดไป");
+              setProgress(0);
+              return;
+            }
+            const portrait = Boolean(
+              templateRef.current &&
+              isPortraitA4Template(templateRef.current.layout_json),
+            );
+            const currentFits =
+              validQuad(quadRef.current) &&
+              !captureGeometry(
+                quadRef.current,
+                v.videoWidth,
+                v.videoHeight,
+                singleRef.current,
+                portrait,
+              );
+            const tracked = quadTracker.current.observe(
+              paperRearm.current.blocked ? null : found.quad,
+              currentFits,
+            );
+            triggerLiveQr(v, now, tracked.quad ?? found.quad);
+            if (!tracked.quad) {
               stable.current = 0;
               setStatus("searching");
               setProgress(0);
               setCaptureHint("ให้เห็นขอบกระดาษครบทั้ง 4 มุม");
-              return;
-            }
-            if (continuousRef.current && !paperRearm.current.observe(true)) {
-              setCaptureHint("ยกใบเดิมออกจากกรอบก่อนวางใบถัดไป");
-              setProgress(0);
               return;
             }
             if (
@@ -730,29 +837,51 @@ export function Scanner({ examId }: { examId?: string }) {
               setProgress(0);
               return;
             }
-            const movement = motionDistance(quadRef.current, found.quad);
-            quadRef.current = found.quad;
-            displayQuad.current = smoothQuad(displayQuad.current, found.quad);
-            setQuad(displayQuad.current);
+            quadRef.current = tracked.quad;
+            displayQuad.current = tracked.display;
+            setQuad(tracked.display);
+            if (
+              !manualPaper.current &&
+              (!templateRef.current ||
+                templateRef.current.layout_json.paperMode !== "full")
+            ) {
+              const inferred = inferQuadSinglePaper(
+                tracked.quad,
+                v.videoWidth,
+                v.videoHeight,
+              );
+              if (inferred !== null && inferred !== singleRef.current) {
+                aspectVotes.current++;
+                if (aspectVotes.current >= 2) {
+                  aspectVotes.current = 0;
+                  setSingle(inferred);
+                  singleRef.current = inferred;
+                  stable.current = 0;
+                }
+              } else {
+                aspectVotes.current = 0;
+              }
+            }
             const geometry = captureGeometry(
-              found.quad,
+              tracked.quad,
               v.videoWidth,
               v.videoHeight,
               singleRef.current,
-              Boolean(
-                templateRef.current &&
-                isPortraitA4Template(templateRef.current.layout_json),
-              ),
+              portrait,
             );
-            stable.current = advanceCaptureStability(
-              stable.current,
-              movement,
-              !geometry &&
-                Boolean(templateRef.current) &&
-                Date.now() >= nextQualityCheck.current,
-            );
+            if (tracked.held) {
+              stable.current = Math.max(0, stable.current - 1);
+            } else {
+              stable.current = advanceCaptureStability(
+                stable.current,
+                tracked.movement,
+                !geometry &&
+                  Boolean(templateRef.current) &&
+                  Date.now() >= nextQualityCheck.current,
+              );
+            }
             setProgress(stable.current);
-            const ready = stable.current >= 5;
+            const ready = stable.current >= 5 && !tracked.held;
             if (geometry) setCaptureHint(geometry);
             else if (stable.current > 0)
               setCaptureHint(
@@ -831,6 +960,7 @@ export function Scanner({ examId }: { examId?: string }) {
       const canvas = detector.current
         ? await detector.current.warp(source, quad, single)
         : warpCanvas(source, quad, single);
+      alignCanvasMarkers(canvas, template, single);
       if (!mounted.current || current !== epoch.current) return;
       if (detector.current) setEngineName(detector.current.engine);
       setCrop(canvas);
@@ -1009,6 +1139,8 @@ export function Scanner({ examId }: { examId?: string }) {
             }
             onChange={(e) => {
               const value = e.target.value === "single";
+              manualPaper.current = true;
+              aspectVotes.current = 0;
               setSingle(value);
               singleRef.current = value;
               stable.current = 0;
@@ -1259,7 +1391,7 @@ export function Scanner({ examId }: { examId?: string }) {
                     ? () => void submit()
                     : template
                       ? warp
-                      : () => void resolveQr(source)
+                      : () => void resolveQr(source, true, quad)
                 }
               >
                 <Check size={18} />

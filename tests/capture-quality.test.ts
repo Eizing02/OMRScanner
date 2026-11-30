@@ -4,7 +4,9 @@ import {
   advanceCaptureStability,
   luminanceQuality,
   assessPaperQuality,
+  alignRasterMarkers,
 } from "@/lib/omr/capture-quality";
+import { readOpticalMarks } from "@/lib/omr/detect-bubbles";
 import sharp from "sharp";
 import { captureFixture } from "./capture-fixture";
 import type { Quad } from "@/lib/omr/camera-geometry";
@@ -104,5 +106,67 @@ describe("auto-capture gates (heuristics, not physical accuracy claims)", () => 
       ).sharpness,
     ).toBeGreaterThan(35);
     expect(luminanceQuality(raster(() => 80)).brightness).toBeLessThan(145);
+  });
+  it("re-aligns a shifted/tilted sheet using the 4 corner markers without altering server reader thresholds", async () => {
+    const { image, template } = await captureFixture();
+    const toRaster = async (buffer: Buffer) => {
+      const { data, info } = await sharp(buffer)
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      return {
+        width: info.width,
+        height: info.height,
+        data: new Uint8ClampedArray(data),
+      };
+    };
+    // Shift the warped sheet by 22px (~3.6mm) in X and 18px (~3.0mm) in Y:
+    // without 4-marker refinement, marker and bubble coordinates miss completely.
+    const shiftedBuf = await sharp({
+      create: {
+        width: 900,
+        height: 1273,
+        channels: 4,
+        background: { r: 255, g: 255, b: 255, alpha: 1 },
+      },
+    })
+      .composite([{ input: image, left: 22, top: 18 }])
+      .png()
+      .toBuffer();
+    const misaligned = await toRaster(shiftedBuf);
+    expect(assessPaperQuality(misaligned, template, true)).toContain("จุดดำ");
+    expect(() => readOpticalMarks(misaligned, template)).toThrow("จุดจัดแนว");
+
+    const refined = alignRasterMarkers(misaligned, template, true);
+    expect(refined.aligned).toBe(true);
+    expect(assessPaperQuality(refined.raster, template, true)).toBeNull();
+    const read = readOpticalMarks(refined.raster, template);
+    expect(read.studentCode).toBe("02074");
+    expect(
+      read.answers.every((a) => a.choice === "A" && a.state === "valid"),
+    ).toBe(true);
+
+    // Missing marker must never be hallucinated.
+    const missing = await sharp(shiftedBuf)
+      .composite([
+        {
+          input: {
+            create: { width: 55, height: 55, channels: 4, background: "white" },
+          },
+          left: 40,
+          top: 40,
+        },
+      ])
+      .png()
+      .toBuffer();
+    const missingRefined = alignRasterMarkers(
+      await toRaster(missing),
+      template,
+      true,
+    );
+    expect(missingRefined.aligned).toBe(false);
+    expect(assessPaperQuality(missingRefined.raster, template, true)).toContain(
+      "จุดดำ",
+    );
   });
 });

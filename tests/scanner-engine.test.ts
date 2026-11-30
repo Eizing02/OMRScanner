@@ -1,7 +1,9 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import {
   defaultQuad,
+  inferQuadSinglePaper,
   paperPoint,
+  QuadTracker,
   smoothQuad,
   type Quad,
 } from "@/lib/omr/camera-geometry";
@@ -102,5 +104,43 @@ describe("scanner coordinate/pipeline invariants", () => {
         data[i] = data[i + 1] = data[i + 2] = 30;
       }
     expect(experimentalLocalFill(image, 30, 30, 5).fill).toBe(100);
+  });
+  it("rejects inner sub-boxes, ignores 1-frame jumps/dropouts, and infers sheet orientation", () => {
+    const tracker = new QuadTracker();
+    const tinyInnerBox: Quad = [
+      { x: 0.35, y: 0.35 },
+      { x: 0.65, y: 0.35 },
+      { x: 0.65, y: 0.65 },
+      { x: 0.35, y: 0.65 },
+    ];
+    expect(tracker.observe(tinyInnerBox).quad).toBeNull();
+
+    const sheet: Quad = [
+      { x: 0.12, y: 0.1 },
+      { x: 0.88, y: 0.1 },
+      { x: 0.88, y: 0.9 },
+      { x: 0.12, y: 0.9 },
+    ];
+    expect(tracker.observe(sheet).quad).toEqual(sheet);
+
+    const innerTable: Quad = [
+      { x: 0.22, y: 0.32 },
+      { x: 0.78, y: 0.32 },
+      { x: 0.78, y: 0.84 },
+      { x: 0.22, y: 0.84 },
+    ];
+    // Single-frame snap to an inner table is held back.
+    const glitch = tracker.observe(innerTable, true);
+    expect(glitch.held).toBe(true);
+    expect(glitch.quad).toEqual(sheet);
+
+    // One-frame detection dropout holds the tracked quad instead of resetting.
+    const dropout = tracker.observe(null);
+    expect(dropout.held).toBe(true);
+    expect(dropout.quad).toEqual(sheet);
+    expect(tracker.observe(null).quad).toBeNull();
+
+    expect(inferQuadSinglePaper(sheet, 1080, 1920)).toBe(true);
+    expect(inferQuadSinglePaper(sheet, 1920, 1080)).toBe(false);
   });
 });

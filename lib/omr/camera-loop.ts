@@ -15,9 +15,18 @@ export function startCameraLoop(
   let stopped = false,
     pending = false,
     last = -Infinity,
-    duration = 65;
+    duration = 65,
+    activeSize = 640;
   let callback: number | undefined,
     timeout: ReturnType<typeof setTimeout> | undefined;
+  function selectSize(elapsed: number) {
+    if (activeSize === 640) {
+      if (elapsed < 26) activeSize = 800;
+      else if (elapsed > 125) activeSize = 480;
+    } else if (activeSize === 800 && elapsed > 52) activeSize = 640;
+    else if (activeSize === 480 && elapsed < 80) activeSize = 640;
+    return activeSize;
+  }
   function schedule() {
     if (stopped) return;
     if (typeof video.requestVideoFrameCallback === "function")
@@ -37,7 +46,7 @@ export function startCameraLoop(
       return;
     pending = true;
     last = now;
-    const size = previewDimension(duration),
+    const size = selectSize(duration),
       scale = Math.min(1, size / Math.max(video.videoWidth, video.videoHeight));
     const width = Math.round(video.videoWidth * scale),
       height = Math.round(video.videoHeight * scale);

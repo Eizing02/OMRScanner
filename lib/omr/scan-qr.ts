@@ -2,6 +2,8 @@ import jsQR from "jsqr";
 import { setTokenSchema } from "@/types/scan";
 import type { LockedScanTemplate } from "@/types/scan";
 import { resolveGeometry } from "./generate-template";
+import { validQuad, type Quad } from "./camera-geometry";
+import { warpCanvas } from "./perspective-canvas";
 
 export type Raster = { width: number; height: number; data: Uint8ClampedArray };
 export function rasterRegion(
@@ -102,4 +104,105 @@ export function readPageQrs(image: Raster) {
   const left = readSetQr(rasterRegion(image, 0, half));
   const right = readSetQr(rasterRegion(image, half, image.width - half));
   return { whole, left, right };
+}
+
+type NativeQrDetector = {
+  detect: (
+    source: HTMLCanvasElement,
+  ) => Promise<{ rawValue?: string; boundingBox?: { x: number } }[]>;
+};
+type NativeQrConstructor = {
+  new (options: { formats: string[] }): NativeQrDetector;
+  getSupportedFormats?: () => Promise<string[]>;
+};
+let cachedNativeQr: Promise<NativeQrDetector | null> | null = null;
+function getNativeQrDetector(): Promise<NativeQrDetector | null> {
+  if (cachedNativeQr) return cachedNativeQr;
+  cachedNativeQr = (async () => {
+    const Ctor = (
+      globalThis as unknown as { BarcodeDetector?: NativeQrConstructor }
+    ).BarcodeDetector;
+    if (!Ctor) return null;
+    try {
+      if (typeof Ctor.getSupportedFormats === "function") {
+        const formats = await Ctor.getSupportedFormats();
+        if (!formats.includes("qr_code")) return null;
+      }
+      return new Ctor({ formats: ["qr_code"] });
+    } catch {
+      return null;
+    }
+  })();
+  return cachedNativeQr;
+}
+
+function readCanvasPageQrs(canvas: HTMLCanvasElement) {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx || !canvas.width || !canvas.height)
+    return { token: null, twoUp: false };
+  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const qrs = readPageQrs({
+    width: canvas.width,
+    height: canvas.height,
+    data: image.data,
+  });
+  if (qrs.left && qrs.right) return { token: qrs.left, twoUp: true };
+  return { token: qrs.whole ?? qrs.left ?? qrs.right ?? null, twoUp: false };
+}
+
+/** Browser live/photo QR lock: native BarcodeDetector -> full/split jsQR -> warped quad jsQR. */
+export async function detectBrowserSetQr(
+  source: HTMLCanvasElement,
+  candidateQuad?: Quad | null,
+  singleHint = true,
+  scratch?: HTMLCanvasElement,
+): Promise<{ token: string | null; twoUp: boolean }> {
+  if (!source.width || !source.height) return { token: null, twoUp: false };
+  const native = await getNativeQrDetector();
+  if (native) {
+    try {
+      const codes = await native.detect(source);
+      const valid = codes.flatMap((code) => {
+        const parsed = setTokenSchema.safeParse(code.rawValue);
+        return parsed.success
+          ? [{ token: parsed.data, x: code.boundingBox?.x ?? 0 }]
+          : [];
+      });
+      if (valid.length > 0) {
+        const xs = valid.map((v) => v.x);
+        const twoUp =
+          valid.length >= 2 &&
+          Math.max(...xs) - Math.min(...xs) > source.width * 0.22;
+        return { token: valid[0].token, twoUp };
+      }
+    } catch {
+      /* Fall through to deterministic jsQR passes. */
+    }
+  }
+  const frame = scratch ?? document.createElement("canvas");
+  try {
+    const scale = Math.min(1, 1500 / Math.max(source.width, source.height));
+    frame.width = Math.max(1, Math.round(source.width * scale));
+    frame.height = Math.max(1, Math.round(source.height * scale));
+    frame.getContext("2d")?.drawImage(source, 0, 0, frame.width, frame.height);
+    const direct = readCanvasPageQrs(frame);
+    if (direct.token) return direct;
+    if (candidateQuad && validQuad(candidateQuad)) {
+      for (const single of [singleHint, !singleHint]) {
+        let rectified: HTMLCanvasElement | null = null;
+        try {
+          rectified = warpCanvas(frame, candidateQuad, single, 540);
+          const warped = readCanvasPageQrs(rectified);
+          if (warped.token) return warped;
+        } catch {
+          /* Ignore degenerate quad candidates during preview. */
+        } finally {
+          if (rectified) rectified.width = rectified.height = 0;
+        }
+      }
+    }
+    return { token: null, twoUp: false };
+  } finally {
+    if (!scratch) frame.width = frame.height = 0;
+  }
 }

@@ -5,6 +5,7 @@ export function warpCanvas(
   source: HTMLCanvasElement,
   quad: Quad,
   single: boolean,
+  baseWidth = 900,
 ) {
   if (!validQuad(quad)) throw new Error("มุมกระดาษไขว้กัน กรุณาปรับใหม่");
   const [p0, p1, p2, p3] = quad.map((p) => ({
@@ -27,7 +28,7 @@ export function warpCanvas(
   const d = p1.y - p0.y + g * p1.y,
     e = p3.y - p0.y + h * p3.y,
     f = p0.y;
-  const width = single ? 900 : 1800,
+  const width = single ? baseWidth : baseWidth * 2,
     height = Math.round(width * (single ? 210 / 148.5 : 210 / 297));
   const canvas = document.createElement("canvas");
   canvas.width = width;
