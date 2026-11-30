@@ -673,51 +673,54 @@ function findLiveFiducialInZone(
   cornerIndex: number,
   expectedSheetHeightPx: number,
 ): { x: number; y: number; size: number } | null {
-  const rx0 = Math.max(0, Math.floor(zone.x * image.width)),
-    ry0 = Math.max(0, Math.floor(zone.y * image.height));
+  const imgW = image.width,
+    imgH = image.height,
+    data = image.data;
+  const rx0 = Math.max(0, Math.floor(zone.x * imgW)),
+    ry0 = Math.max(0, Math.floor(zone.y * imgH));
   const rx1 = Math.min(
-      image.width - 1,
-      Math.ceil((zone.x + zone.width) * image.width),
+      imgW - 1,
+      Math.ceil((zone.x + zone.width) * imgW),
     ),
     ry1 = Math.min(
-      image.height - 1,
-      Math.ceil((zone.y + zone.height) * image.height),
+      imgH - 1,
+      Math.ceil((zone.y + zone.height) * imgH),
     );
   const rw = rx1 - rx0 + 1,
     rh = ry1 - ry0 + 1;
   if (rw < 16 || rh < 16) return null;
 
   const stride = rw + 1;
+  const gray = new Float32Array(rw * rh);
   const integral = new Float64Array(stride * (rh + 1));
-  const grayAt = (px: number, py: number) => {
-    const i = (py * image.width + px) * 4;
-    return (
-      image.data[i] * 0.2126 +
-      image.data[i + 1] * 0.7152 +
-      image.data[i + 2] * 0.0722
-    );
-  };
   for (let y = 0; y < rh; y++) {
     let rowSum = 0;
+    const srcRow = (ry0 + y) * imgW + rx0;
+    const gRow = y * rw;
+    const prevRow = y * stride;
+    const currRow = (y + 1) * stride;
     for (let x = 0; x < rw; x++) {
-      rowSum += grayAt(rx0 + x, ry0 + y);
-      integral[(y + 1) * stride + (x + 1)] =
-        integral[y * stride + (x + 1)] + rowSum;
+      const i = (srcRow + x) * 4;
+      const g =
+        data[i] * 0.2126 + data[i + 1] * 0.7152 + data[i + 2] * 0.0722;
+      gray[gRow + x] = g;
+      rowSum += g;
+      integral[currRow + x + 1] = integral[prevRow + x + 1] + rowSum;
     }
   }
-  const boxMean = (x0: number, y0: number, x1: number, y1: number) => {
-    const ax0 = Math.max(rx0, x0) - rx0,
-      ay0 = Math.max(ry0, y0) - ry0;
-    const ax1 = Math.min(rx1, x1) - rx0,
-      ay1 = Math.min(ry1, y1) - ry0;
-    if (ax1 < ax0 || ay1 < ay0) return { mean: 0, area: 0 };
+  const boxMeanOnly = (x0: number, y0: number, x1: number, y1: number) => {
+    const ax0 = (x0 < rx0 ? rx0 : x0) - rx0,
+      ay0 = (y0 < ry0 ? ry0 : y0) - ry0;
+    const ax1 = (x1 > rx1 ? rx1 : x1) - rx0,
+      ay1 = (y1 > ry1 ? ry1 : y1) - ry0;
+    if (ax1 < ax0 || ay1 < ay0) return 0;
     const area = (ax1 - ax0 + 1) * (ay1 - ay0 + 1);
     const sum =
       integral[(ay1 + 1) * stride + (ax1 + 1)] -
       integral[ay0 * stride + (ax1 + 1)] -
       integral[(ay1 + 1) * stride + ax0] +
       integral[ay0 * stride + ax0];
-    return { mean: sum / area, area };
+    return sum / area;
   };
 
   const mmPx = Math.max(2, expectedSheetHeightPx / 245);
@@ -738,69 +741,133 @@ function findLiveFiducialInZone(
     bestMid = 150,
     bestSpan = 6;
 
-  for (const r of radii) {
+  // Reusable strip bounds avoid per-pixel array/object allocations in the hot loop.
+  const sx0 = new Int32Array(4);
+  const sy0 = new Int32Array(4);
+  const sx1 = new Int32Array(4);
+  const sy1 = new Int32Array(4);
+
+  for (let ri = 0; ri < radii.length; ri++) {
+    const r = radii[ri];
     const mix = Math.max(r + 2, Math.round(r * 1.85));
     const mox = Math.max(mix + 2, Math.round(r * 3.1));
     const minX = rx0 + r,
       maxX = rx1 - r;
     const minY = ry0 + r,
       maxY = ry1 - r;
+    const limit = Math.ceil(r * 3.6);
+    const minSpan = r * 1.4;
+    const maxSpan = r * 3.5;
 
     for (let cy = minY; cy <= maxY; cy += step) {
+      const ly = cy - ry0;
+      const gRow = ly * rw;
       for (let cx = minX; cx <= maxX; cx += step) {
-        if (grayAt(cx, cy) > 150) continue;
-        const core = boxMean(cx - r, cy - r, cx + r, cy + r);
-        if (core.area < 9 || core.mean > 142) continue;
+        const lx = cx - rx0;
+        if (gray[gRow + lx] > 150) continue;
+
+        const cax0 = lx - r,
+          cay0 = ly - r;
+        const cax1 = lx + r,
+          cay1 = ly + r;
+        const coreArea = (cax1 - cax0 + 1) * (cay1 - cay0 + 1);
+        if (coreArea < 9) continue;
+        const coreSum =
+          integral[(cay1 + 1) * stride + (cax1 + 1)] -
+          integral[cay0 * stride + (cax1 + 1)] -
+          integral[(cay1 + 1) * stride + cax0] +
+          integral[cay0 * stride + cax0];
+        const coreMean = coreSum / coreArea;
+        if (coreMean > 142) continue;
 
         // Reject hollow frames/digits/rings: all 4 sub-quadrants must be dark.
         if (
-          boxMean(cx - r, cy - r, cx, cy).mean > 158 ||
-          boxMean(cx, cy - r, cx + r, cy).mean > 158 ||
-          boxMean(cx - r, cy, cx, cy + r).mean > 158 ||
-          boxMean(cx, cy, cx + r, cy + r).mean > 158
+          boxMeanOnly(cx - r, cy - r, cx, cy) > 158 ||
+          boxMeanOnly(cx, cy - r, cx + r, cy) > 158 ||
+          boxMeanOnly(cx - r, cy, cx, cy + r) > 158 ||
+          boxMeanOnly(cx, cy, cx + r, cy + r) > 158
         )
           continue;
 
-        const strips = [
-          boxMean(cx - mix, cy - mox, cx + mix, cy - mix),
-          boxMean(cx - mix, cy + mix, cx + mix, cy + mox),
-          boxMean(cx - mox, cy - mix, cx - mix, cy + mix),
-          boxMean(cx + mix, cy - mix, cx + mox, cy + mix),
-        ].filter((s) => s.area >= 6);
-        if (strips.length < 2) continue;
-        if (strips.some((s) => s.mean < 85 || s.mean - core.mean < 34))
-          continue;
+        sx0[0] = cx - mix;
+        sy0[0] = cy - mox;
+        sx1[0] = cx + mix;
+        sy1[0] = cy - mix;
+        sx0[1] = cx - mix;
+        sy0[1] = cy + mix;
+        sx1[1] = cx + mix;
+        sy1[1] = cy + mox;
+        sx0[2] = cx - mox;
+        sy0[2] = cy - mix;
+        sx1[2] = cx - mix;
+        sy1[2] = cy + mix;
+        sx0[3] = cx + mix;
+        sy0[3] = cy - mix;
+        sx1[3] = cx + mox;
+        sy1[3] = cy + mix;
 
-        const moatMean =
-          strips.reduce((acc, s) => acc + s.mean * s.area, 0) /
-          strips.reduce((acc, s) => acc + s.area, 0);
-        const contrast = moatMean - core.mean;
+        let validStrips = 0,
+          moatWeighted = 0,
+          moatArea = 0,
+          stripOk = true;
+        for (let s = 0; s < 4; s++) {
+          const x0 = sx0[s],
+            y0 = sy0[s],
+            x1 = sx1[s],
+            y1 = sy1[s];
+          const ax0 = (x0 < rx0 ? rx0 : x0) - rx0,
+            ay0 = (y0 < ry0 ? ry0 : y0) - ry0;
+          const ax1 = (x1 > rx1 ? rx1 : x1) - rx0,
+            ay1 = (y1 > ry1 ? ry1 : y1) - ry0;
+          if (ax1 < ax0 || ay1 < ay0) continue;
+          const area = (ax1 - ax0 + 1) * (ay1 - ay0 + 1);
+          if (area < 6) continue;
+          const sum =
+            integral[(ay1 + 1) * stride + (ax1 + 1)] -
+            integral[ay0 * stride + (ax1 + 1)] -
+            integral[(ay1 + 1) * stride + ax0] +
+            integral[ay0 * stride + ax0];
+          const mean = sum / area;
+          if (mean < 85 || mean - coreMean < 34) {
+            stripOk = false;
+            break;
+          }
+          validStrips++;
+          moatWeighted += sum;
+          moatArea += area;
+        }
+        if (!stripOk || validStrips < 2) continue;
+
+        const moatMean = moatWeighted / moatArea;
+        const contrast = moatMean - coreMean;
         if (contrast < 42) continue;
 
-        const mid = (core.mean + moatMean) / 2;
-        const limit = Math.ceil(r * 3.6);
-        let lx = 0,
-          rx = 0,
-          uy = 0,
-          dy = 0;
-        while (lx <= limit && cx - lx >= rx0 && grayAt(cx - lx, cy) < mid) lx++;
-        while (rx <= limit && cx + rx <= rx1 && grayAt(cx + rx, cy) < mid) rx++;
-        while (uy <= limit && cy - uy >= ry0 && grayAt(cx, cy - uy) < mid) uy++;
-        while (dy <= limit && cy + dy <= ry1 && grayAt(cx, cy + dy) < mid) dy++;
-        const spanX = lx + rx - 1,
-          spanY = uy + dy - 1;
+        const mid = (coreMean + moatMean) * 0.5;
+        let rl = 0,
+          rr = 0,
+          ru = 0,
+          rd = 0;
+        while (rl <= limit && lx - rl >= 0 && gray[gRow + lx - rl] < mid) rl++;
+        while (rr <= limit && lx + rr < rw && gray[gRow + lx + rr] < mid) rr++;
+        while (ru <= limit && ly - ru >= 0 && gray[(ly - ru) * rw + lx] < mid)
+          ru++;
+        while (rd <= limit && ly + rd < rh && gray[(ly + rd) * rw + lx] < mid)
+          rd++;
+        const spanX = rl + rr - 1,
+          spanY = ru + rd - 1;
         if (
-          spanX < r * 1.4 ||
-          spanX > r * 3.5 ||
-          spanY < r * 1.4 ||
-          spanY > r * 3.5 ||
-          Math.max(spanX / spanY, spanY / spanX) > 1.55
+          spanX < minSpan ||
+          spanX > maxSpan ||
+          spanY < minSpan ||
+          spanY > maxSpan ||
+          spanX > spanY * 1.55 ||
+          spanY > spanX * 1.55
         )
           continue;
 
         // Clockwise corner extremity bias: 0=TL, 1=TR, 2=BR, 3=BL
-        const nx = (cx - rx0) / rw,
-          ny = (cy - ry0) / rh;
+        const nx = lx / rw,
+          ny = ly / rh;
         const extremity =
           cornerIndex === 0
             ? 2 - nx - ny
@@ -815,7 +882,7 @@ function findLiveFiducialInZone(
           bestX = cx;
           bestY = cy;
           bestMid = mid;
-          bestSpan = (spanX + spanY) / 2;
+          bestSpan = (spanX + spanY) * 0.5;
         }
       }
     }
@@ -826,17 +893,14 @@ function findLiveFiducialInZone(
   let sumW = 0,
     sumX = 0,
     sumY = 0;
-  for (
-    let py = Math.max(ry0, bestY - win);
-    py <= Math.min(ry1, bestY + win);
-    py++
-  ) {
-    for (
-      let px = Math.max(rx0, bestX - win);
-      px <= Math.min(rx1, bestX + win);
-      px++
-    ) {
-      const w = Math.max(0, bestMid - grayAt(px, py));
+  const py0 = Math.max(ry0, bestY - win),
+    py1 = Math.min(ry1, bestY + win);
+  const px0 = Math.max(rx0, bestX - win),
+    px1 = Math.min(rx1, bestX + win);
+  for (let py = py0; py <= py1; py++) {
+    const gRow = (py - ry0) * rw;
+    for (let px = px0; px <= px1; px++) {
+      const w = bestMid - gray[gRow + (px - rx0)];
       if (w > 0) {
         sumW += w;
         sumX += px * w;
@@ -846,8 +910,8 @@ function findLiveFiducialInZone(
   }
   if (sumW <= 0) return null;
   return {
-    x: sumX / sumW / image.width,
-    y: sumY / sumW / image.height,
+    x: sumX / sumW / imgW,
+    y: sumY / sumW / imgH,
     size: bestSpan,
   };
 }
@@ -974,8 +1038,32 @@ export function refineFiducialsOnRaster(
   approxQuad: Quad,
 ): Quad | null {
   const refined: Point[] = [];
+  const spanX = Math.min(
+    Math.hypot(
+      (approxQuad[1].x - approxQuad[0].x) * image.width,
+      (approxQuad[1].y - approxQuad[0].y) * image.height,
+    ),
+    Math.hypot(
+      (approxQuad[2].x - approxQuad[3].x) * image.width,
+      (approxQuad[2].y - approxQuad[3].y) * image.height,
+    ),
+  );
+  const spanY = Math.min(
+    Math.hypot(
+      (approxQuad[3].x - approxQuad[0].x) * image.width,
+      (approxQuad[3].y - approxQuad[0].y) * image.height,
+    ),
+    Math.hypot(
+      (approxQuad[2].x - approxQuad[1].x) * image.width,
+      (approxQuad[2].y - approxQuad[1].y) * image.height,
+    ),
+  );
   const winX = Math.max(12, Math.round(image.width * 0.035));
   const winY = Math.max(12, Math.round(image.height * 0.035));
+  const safeX = Math.max(6, Math.floor(spanX * 0.018));
+  const safeY = Math.max(6, Math.floor(spanY * 0.016));
+  const innerX = Math.max(6, Math.min(Math.round(winX * 0.55), safeX));
+  const innerY = Math.max(6, Math.min(Math.round(winY * 0.55), safeY));
   const grayAt = (px: number, py: number) => {
     const i = (py * image.width + px) * 4;
     return (
@@ -999,8 +1087,6 @@ export function refineFiducialsOnRaster(
     const light = samples[Math.floor(samples.length * 0.75)] ?? 255;
     if (light - dark < 45) return null;
     const mid = dark + (light - dark) * 0.42;
-    const innerX = Math.max(6, Math.round(winX * 0.55));
-    const innerY = Math.max(6, Math.round(winY * 0.55));
     let sumW = 0,
       sumX = 0,
       sumY = 0;

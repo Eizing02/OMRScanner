@@ -1,6 +1,7 @@
 node_modules/
 .next/
 out/
+rust/omr-cv/target/
 .env*
 !.env.example
 coverage/

@@ -136,12 +136,15 @@ function getNativeQrDetector(): Promise<NativeQrDetector | null> {
   return cachedNativeQr;
 }
 
-function readCanvasPageQrs(canvas: HTMLCanvasElement) {
+function readCanvasPageQrs(
+  canvas: HTMLCanvasElement,
+  pageReader: typeof readPageQrs = readPageQrs,
+) {
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx || !canvas.width || !canvas.height)
     return { token: null, twoUp: false };
   const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const qrs = readPageQrs({
+  const qrs = pageReader({
     width: canvas.width,
     height: canvas.height,
     data: image.data,
@@ -150,12 +153,13 @@ function readCanvasPageQrs(canvas: HTMLCanvasElement) {
   return { token: qrs.whole ?? qrs.left ?? qrs.right ?? null, twoUp: false };
 }
 
-/** Browser live/photo QR lock: native BarcodeDetector -> full/split jsQR -> warped quad jsQR. */
+/** Browser live/photo QR lock: native BarcodeDetector -> full/split QR -> warped quad QR. */
 export async function detectBrowserSetQr(
   source: HTMLCanvasElement,
   candidateQuad?: Quad | null,
   singleHint = true,
   scratch?: HTMLCanvasElement,
+  pageReader: typeof readPageQrs = readPageQrs,
 ): Promise<{ token: string | null; twoUp: boolean }> {
   if (!source.width || !source.height) return { token: null, twoUp: false };
   const native = await getNativeQrDetector();
@@ -176,7 +180,7 @@ export async function detectBrowserSetQr(
         return { token: valid[0].token, twoUp };
       }
     } catch {
-      /* Fall through to deterministic jsQR passes. */
+      /* Fall through to deterministic QR passes. */
     }
   }
   const frame = scratch ?? document.createElement("canvas");
@@ -185,14 +189,14 @@ export async function detectBrowserSetQr(
     frame.width = Math.max(1, Math.round(source.width * scale));
     frame.height = Math.max(1, Math.round(source.height * scale));
     frame.getContext("2d")?.drawImage(source, 0, 0, frame.width, frame.height);
-    const direct = readCanvasPageQrs(frame);
+    const direct = readCanvasPageQrs(frame, pageReader);
     if (direct.token) return direct;
     if (candidateQuad && validQuad(candidateQuad)) {
       for (const single of [singleHint, !singleHint]) {
         let rectified: HTMLCanvasElement | null = null;
         try {
           rectified = warpCanvas(frame, candidateQuad, single, 540);
-          const warped = readCanvasPageQrs(rectified);
+          const warped = readCanvasPageQrs(rectified, pageReader);
           if (warped.token) return warped;
         } catch {
           /* Ignore degenerate quad candidates during preview. */

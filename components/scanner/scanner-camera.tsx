@@ -21,7 +21,16 @@ import {
   type Point,
   type Quad,
 } from "@/lib/omr/camera-geometry";
-import { detectBrowserSetQr, orientAndReadCanvasQr } from "@/lib/omr/scan-qr";
+import { detectBrowserSetQr } from "@/lib/omr/scan-qr";
+import {
+  detectLiveFiducialsFast,
+  initCvEngine,
+  orientAndReadCanvasQrFast,
+  readPageQrsFast,
+  releaseCvBuffers,
+  warpAndOrientCanvasFromFiducialsFast,
+  warpCanvasFromFiducialsFast,
+} from "@/lib/omr/cv-engine";
 import { isPortraitA4Template } from "@/lib/omr/school-grid";
 import { warpCanvas } from "@/lib/omr/perspective-canvas";
 import { compressScanBlob, retainCaptureBlob } from "@/lib/omr/compress-image";
@@ -44,10 +53,8 @@ import {
   advanceCaptureStability,
   alignCanvasMarkers,
   fiducialTargetZones,
-  detectLiveFiducials,
   extrapolateSheetQuadFromFiducials,
   fiducialSourceResolutionError,
-  warpCanvasFromFiducials,
 } from "@/lib/omr/capture-quality";
 import { Notice, Badge, PageHeading, Modal } from "@/components/ui/primitives";
 import type { LockedScanTemplate, ScanReceipt } from "@/types/scan";
@@ -386,6 +393,7 @@ export function Scanner({ examId }: { examId?: string }) {
     detector.current?.dispose();
     detector.current = null;
     loadingDetector.current = null;
+    releaseCvBuffers();
     if (qrFrame.current) qrFrame.current.width = qrFrame.current.height = 0;
     if (fiducialFrame.current)
       fiducialFrame.current.width = fiducialFrame.current.height = 0;
@@ -594,6 +602,7 @@ export function Scanner({ examId }: { examId?: string }) {
         candidateQuad,
         singleRef.current,
         frame,
+        readPageQrsFast,
       );
       if (!token) {
         if (force)
@@ -673,14 +682,15 @@ export function Scanner({ examId }: { examId?: string }) {
     if (automaticCrop && locked) return;
 
     // Check 4-corner fiducials on uploaded photos/screenshots (including full-bleed crops).
+    void initCvEngine();
     let detectedOuter: Quad | null = null;
     try {
       const raster = sampleFiducialRaster(canvas);
       if (raster) {
-        let fid = detectLiveFiducials(raster, singleRef.current);
+        let fid = detectLiveFiducialsFast(raster, singleRef.current);
         let singleDetected = singleRef.current;
         if (!fid.quad && !manualPaper.current) {
-          const alt = detectLiveFiducials(raster, !singleRef.current);
+          const alt = detectLiveFiducialsFast(raster, !singleRef.current);
           if (alt.quad) {
             fid = alt;
             singleDetected = !singleRef.current;
@@ -736,7 +746,7 @@ export function Scanner({ examId }: { examId?: string }) {
       const { canvas } = still;
       const raster = sampleFiducialRaster(canvas);
       const markers = raster
-        ? detectLiveFiducials(raster, paper.single).quad
+        ? detectLiveFiducialsFast(raster, paper.single).quad
         : null;
       // A phone can crop or rotate its still differently from its video.
       if (
@@ -750,14 +760,13 @@ export function Scanner({ examId }: { examId?: string }) {
         )
       )
         return null;
-      crop = warpCanvasFromFiducials(
+      ({ canvas: crop } = warpAndOrientCanvasFromFiducialsFast(
         canvas,
         markers,
         paper.width,
         paper.height,
         paper.single,
-      );
-      orientAndReadCanvasQr(crop, paper.single);
+      ));
       if (assessCanvasPaperQuality(crop, template, paper.single)) return null;
       accepted = true;
       return { ...still, crop };
@@ -802,7 +811,7 @@ export function Scanner({ examId }: { examId?: string }) {
       if (!fctx) throw new Error("อ่านภาพจากกล้องไม่ได้");
       fctx.drawImage(v, 0, 0);
 
-      // Step 1: Flatten immediately from the 4 corner fiducials (before QR!).
+      // Step 1 & 2: Flatten from 4 corner fiducials and read/orient QR (auto-rotates 180° if upside down).
       let singleMode = singleRef.current;
       const initW = singleMode
         ? templateRef.current &&
@@ -811,16 +820,19 @@ export function Scanner({ examId }: { examId?: string }) {
           : 148.5
         : 297;
       const initH = singleMode && initW === 210 ? 297 : 210;
-      processed = warpCanvasFromFiducials(
+      const firstPass = warpAndOrientCanvasFromFiducialsFast(
         videoCanvas,
         markerQuad,
         initW,
         initH,
         singleMode,
       );
-
-      // Step 2: Read QR on the clean flattened sheet (auto-rotates 180° if upside down).
-      const qrRead = orientAndReadCanvasQr(processed, singleMode);
+      processed = firstPass.canvas;
+      const qrRead = {
+        token: firstPass.token,
+        rotated180: firstPass.rotated180,
+        twoUp: firstPass.twoUp,
+      };
       if (!qrRead.token) {
         nextQualityCheck.current = Date.now() + 140;
         setStatus("unstable");
@@ -858,14 +870,13 @@ export function Scanner({ examId }: { examId?: string }) {
       const targetH = singleMode && targetW === 210 ? 297 : 210;
       if (targetW !== initW || targetH !== initH) {
         processed.width = processed.height = 0;
-        processed = warpCanvasFromFiducials(
+        ({ canvas: processed } = warpAndOrientCanvasFromFiducialsFast(
           videoCanvas,
           markerQuad,
           targetW,
           targetH,
           singleMode,
-        );
-        orientAndReadCanvasQr(processed, singleMode);
+        ));
       }
 
       // Rectification enlarges pixels. Measure detail in the native image first.
@@ -1178,6 +1189,7 @@ export function Scanner({ examId }: { examId?: string }) {
         media.getTracks().forEach((t) => t.stop());
         return;
       }
+      void initCvEngine();
       void ensureDetector().catch(() => undefined);
       stable.current = 0;
       let nextQr = 0;
@@ -1210,7 +1222,7 @@ export function Scanner({ examId }: { examId?: string }) {
             const sctx = sample.getContext("2d", { willReadFrequently: true });
             if (!sctx) return;
             sctx.drawImage(v, 0, 0, fw, fh);
-            const fiducials = detectLiveFiducials(
+            const fiducials = detectLiveFiducialsFast(
               {
                 width: fw,
                 height: fh,
@@ -1398,7 +1410,7 @@ export function Scanner({ examId }: { examId?: string }) {
             : 148.5
           : 297;
         const sheetH = single && sheetW === 210 ? 297 : 210;
-        canvas = warpCanvasFromFiducials(
+        canvas = warpCanvasFromFiducialsFast(
           source,
           uploadedFiducials.current,
           sheetW,
@@ -1411,7 +1423,7 @@ export function Scanner({ examId }: { examId?: string }) {
           : warpCanvas(source, quad, single);
         alignCanvasMarkers(canvas, template, single);
       }
-      orientAndReadCanvasQr(canvas, single);
+      orientAndReadCanvasQrFast(canvas, single);
       if (!mounted.current || current !== epoch.current) return;
       if (detector.current) setEngineName(detector.current.engine);
       setCrop(canvas);
