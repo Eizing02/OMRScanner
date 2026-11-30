@@ -24,6 +24,7 @@ import {
   type Raster,
 } from "@/lib/omr/scan-qr";
 import { readOpticalMarks } from "@/lib/omr/detect-bubbles";
+import { evidenceLeaf } from "@/lib/omr/scan-evidence";
 import { isPortraitA4Template } from "@/lib/omr/school-grid";
 import { scanDatabaseError } from "@/lib/omr/scan-errors";
 import { rosterRpc } from "@/lib/import/roster-api";
@@ -33,6 +34,13 @@ export async function GET(request: Request) {
   try {
     const { db, schoolId } = await context();
     const params = new URL(request.url).searchParams;
+    if (params.get("view") === "image_cleanup") {
+      const result = await db.rpc("manage_scan_evidence", {
+        input: { school_id: schoolId, action: "preview" },
+      });
+      if (result.error) throw scanDatabaseError(result.error.message);
+      return json(result.data);
+    }
     if (params.has("view")) {
       const parsed = z
         .object({
@@ -91,14 +99,36 @@ export async function GET(request: Request) {
       const id = z.uuid().safeParse(params.get("media"));
       if (!id.success)
         throw new ApiError("INVALID_SCAN", "รหัสภาพไม่ถูกต้อง", 422);
-      const { data, error } = await db
+      const media = await db
         .from("scan_records")
-        .select("image_url,image_public_id,template_id")
+        .select(
+          "image_public_id,template_id,scan_uploads(images_removed_at,image_cleanup_started_at)",
+        )
         .eq("school_id", schoolId)
         .eq("id", id.data)
         .maybeSingle();
+      // Existing evidence remains readable while a workspace is rolling out 027.
+      const { data, error } =
+        media.error && /does not exist|schema cache/.test(media.error.message)
+          ? await db
+              .from("scan_records")
+              .select("image_public_id,template_id")
+              .eq("school_id", schoolId)
+              .eq("id", id.data)
+              .maybeSingle()
+          : media;
       if (error) throw scanDatabaseError(error.message);
       if (!data) throw new ApiError("SCAN_NOT_FOUND", "ไม่พบภาพสแกน", 404);
+      const upload = (
+        data as unknown as {
+          scan_uploads?: {
+            images_removed_at: string | null;
+            image_cleanup_started_at: string | null;
+          };
+        }
+      ).scan_uploads;
+      if (upload?.images_removed_at) return json({ status: "expired" });
+      if (upload?.image_cleanup_started_at) return json({ status: "cleaning" });
       const paths = [data.image_public_id];
       const signed = await db.storage
         .from("scan-images")
@@ -186,16 +216,10 @@ export async function POST(request: Request) {
       input.paper === "a4"
         ? [
             processed.raster,
-            rasterRegion(
-              processed.raster,
-              0,
-              Math.floor(processed.raster.width / 2),
-            ),
-            rasterRegion(
-              processed.raster,
-              Math.floor(processed.raster.width / 2),
-              processed.raster.width - Math.floor(processed.raster.width / 2),
-            ),
+            ...[0, 1].map((slot) => {
+              const leaf = evidenceLeaf(processed.raster.width, slot, true);
+              return rasterRegion(processed.raster, leaf.left, leaf.width);
+            }),
           ]
         : [processed.raster];
     const reads = regions.map(readSetQrDetails);
@@ -364,14 +388,57 @@ export async function POST(request: Request) {
     return failure(error);
   }
 }
-// Retire legacy originals on review, not in a GET request or a migration.
-// No result/processed evidence is deleted here. Safe to repeat after a timeout.
+// Retiring a legacy original and explicitly cleaning expired evidence are
+// separate commands. Both can finish a previously interrupted Storage removal.
 export async function DELETE(request: Request) {
   try {
     const { db, schoolId } = await context(true);
-    const parsed = z
-      .object({ scanId: z.uuid() })
-      .safeParse(await requestBody(request));
+    const raw = await requestBody(request);
+    if (raw?.action === "cleanup_images") {
+      const command = z
+        .object({
+          uploadIds: z
+            .array(z.uuid().toLowerCase())
+            .min(1)
+            .max(50)
+            .refine((ids) => new Set(ids).size === ids.length),
+        })
+        .safeParse(raw);
+      if (!command.success)
+        throw new ApiError("INVALID_REVIEW", "เลือกรายการภาพให้ถูกต้อง", 422);
+      const input = { school_id: schoolId, uploadIds: command.data.uploadIds };
+      const plan = await db.rpc("manage_scan_evidence", {
+        input: { ...input, action: "begin" },
+      });
+      if (plan.error) throw scanDatabaseError(plan.error.message);
+      const paths = z
+        .array(z.string().startsWith(`${schoolId}/`))
+        .max(100)
+        .safeParse(plan.data?.paths);
+      if (!paths.success)
+        throw new ApiError(
+          "INVALID_IMAGE_PATH",
+          "ตรวจเส้นทางภาพไม่สำเร็จ",
+          409,
+        );
+      let filesRemoved = 0;
+      if (paths.data.length) {
+        const removed = await db.storage.from("scan-images").remove(paths.data);
+        if (removed.error)
+          throw scanDatabaseError("SCAN_EVIDENCE_CLEANUP_PENDING");
+        filesRemoved = removed.data.length;
+      }
+      const done = await db.rpc("manage_scan_evidence", {
+        input: { ...input, action: "finish" },
+      });
+      if (done.error) throw scanDatabaseError(done.error.message);
+      return json({
+        removed: true,
+        filesRemoved,
+        uploadsFinished: done.data?.uploadsFinished,
+      });
+    }
+    const parsed = z.object({ scanId: z.uuid() }).safeParse(raw);
     if (!parsed.success)
       throw new ApiError("INVALID_SCAN", "รหัสภาพไม่ถูกต้อง", 422);
     const input = { school_id: schoolId, scan_id: parsed.data.scanId };
@@ -407,6 +474,18 @@ export async function PATCH(request: Request) {
   try {
     const { db, schoolId } = await context(true);
     const raw = await requestBody(request);
+    if (raw?.action === "hold_images") {
+      const command = z
+        .object({ examId: z.uuid(), keep: z.boolean() })
+        .safeParse(raw);
+      if (!command.success)
+        throw new ApiError("INVALID_REVIEW", "เลือกชุดสอบให้ถูกต้อง", 422);
+      const result = await db.rpc("manage_scan_evidence", {
+        input: { action: "hold", school_id: schoolId, ...command.data },
+      });
+      if (result.error) throw scanDatabaseError(result.error.message);
+      return json(result.data);
+    }
     if (raw?.action === "save_reviews") {
       const draft = saveReviewBatchSchema.safeParse(raw);
       if (!draft.success)

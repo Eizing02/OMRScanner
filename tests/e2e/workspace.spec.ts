@@ -116,7 +116,7 @@ test("create demo exam, stage edits, confirm and download PDF", async ({
   await expect(page.locator(".review-save-summary")).toContainText(
     "รอบันทึก 1 ใบ",
   );
-  await page.getByRole("checkbox", { name: "ยืนยันคะแนนเมื่อบันทึก" }).check();
+  await page.getByRole("checkbox", { name: "ยืนยันคะแนนเมื่อบันทึก" }).click();
   await page.getByRole("button", { name: "บันทึกการแก้ไข" }).click();
   await page
     .getByRole("combobox", { name: "สถานะผลสแกน" })

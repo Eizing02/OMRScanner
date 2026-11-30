@@ -1,7 +1,7 @@
 import type { LockedScanTemplate, OpticalRead } from "@/types/scan";
 import type { Raster } from "./scan-qr";
 import { choices } from "@/types/exam";
-import { resolveGeometry } from "./generate-template";
+import { resolveGeometry, type SheetGeometry } from "./generate-template";
 
 // Sample only the inner disk: exclude outlines. Ink printed in a blank bubble
 // is deliberately not treated as a mark until the marked-area threshold is met.
@@ -129,22 +129,16 @@ function refineMarkerCenter(
       }
     }
   }
-  if (sumW <= 0) return { x: expectedX, y: expectedY };
+  if (sumW <= 0) return { x: expectedX, y: expectedY, verified: false };
   const cx = sumX / sumW;
   const cy = sumY / sumW;
   if (Math.hypot(cx - expectedX, cy - expectedY) > maxShift) {
-    return { x: expectedX, y: expectedY };
+    return { x: expectedX, y: expectedY, verified: false };
   }
-  return { x: cx, y: cy };
+  return { x: cx, y: cy, verified: true };
 }
 
-export function readOpticalMarks(
-  image: Raster,
-  template: LockedScanTemplate,
-): OpticalRead {
-  const omr = template.omr_json,
-    layout = template.layout_json;
-  const g = resolveGeometry(layout);
+export function alignOpticalSheet(image: Raster, g: SheetGeometry) {
   const sx = image.width / g.sheetWidth,
     sy = image.height / g.sheetHeight;
   if (Math.abs(sx / sy - 1) > 0.035)
@@ -157,7 +151,7 @@ export function readOpticalMarks(
   // Registration markers are required evidence that this is the entire sheet,
   // not a QR crop or a page stretched to an arbitrary bounding rectangle.
   const markerRadius = 0.65 * scale;
-  const refinedMarkers: { x: number; y: number }[] = [];
+  const refinedMarkers: ReturnType<typeof refineMarkerCenter>[] = [];
   for (const { x, y } of g.markers) {
     const mx = (x + 1.5) * sx;
     const my = (y + 1.5) * sy;
@@ -185,6 +179,20 @@ export function readOpticalMarks(
       y: w00 * mTL.y + w10 * mTR.y + w01 * mBL.y + w11 * mBR.y,
     };
   };
+  return {
+    scale,
+    mapPoint,
+    reliable: refinedMarkers.every((marker) => marker.verified),
+  };
+}
+
+export function readOpticalMarks(
+  image: Raster,
+  template: LockedScanTemplate,
+): OpticalRead {
+  const omr = template.omr_json;
+  const layout = template.layout_json;
+  const { scale, mapPoint } = alignOpticalSheet(image, resolveGeometry(layout));
   const bubbleRadius = 1.8 * scale * 0.76;
   const sample = (xMm: number, yMm: number) => {
     const pt = mapPoint(xMm, yMm);

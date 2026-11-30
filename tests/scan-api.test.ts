@@ -280,6 +280,50 @@ describe("scan HTTP boundary with real compressed QR/OMR pixels", () => {
     });
     expect(mock.remove).not.toHaveBeenCalled();
   });
+  it("reports evidence that has expired without signing its old object path", async () => {
+    mock.media = {
+      image_public_id: "old/processed.jpg",
+      template_id: examId,
+      scan_uploads: { images_removed_at: "2026-11-30T09:00:00Z" },
+    };
+    const response = await GET(
+      new Request(`http://localhost/api/scan-records?media=${examId}`),
+    );
+    expect(response.status).toBe(200);
+    expect((await response.json()).data).toEqual({ status: "expired" });
+    expect(mock.signed).not.toHaveBeenCalled();
+  });
+  it("finishes an evidence cleanup only after Storage acknowledges deletion", async () => {
+    const path = "20000000-0000-4000-8000-000000000099/request/processed.jpg";
+    const command = () =>
+      new Request("http://localhost/api/scan-records", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "cleanup_images", uploadIds: [examId] }),
+      });
+    mock.rpc.mockImplementation(async (_, { input }) => ({
+      data:
+        input.action === "begin" ? { paths: [path] } : { uploadsFinished: 1 },
+      error: null,
+    }));
+    mock.remove.mockResolvedValueOnce({ error: { message: "offline" } });
+    expect((await DELETE(command())).status).toBe(503);
+    expect(mock.rpc).toHaveBeenCalledTimes(1);
+    mock.rpc.mockClear();
+    mock.remove
+      .mockClear()
+      .mockResolvedValueOnce({ data: [{ name: path }], error: null });
+    const response = await DELETE(command());
+    expect((await response.json()).data).toMatchObject({
+      filesRemoved: 1,
+      uploadsFinished: 1,
+    });
+    expect(mock.remove).toHaveBeenCalledWith([path]);
+    expect(mock.rpc.mock.calls.map(([, { input }]) => input.action)).toEqual([
+      "begin",
+      "finish",
+    ]);
+  });
   it("retires only the RPC-selected owned original, after storage success, without letting readers delete", async () => {
     const original =
       "20000000-0000-4000-8000-000000000099/request/original.jpg";

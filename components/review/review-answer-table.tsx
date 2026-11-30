@@ -1,5 +1,11 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import {
+  Fragment,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import Link from "next/link";
 import {
   Image as ImageIcon,
@@ -38,10 +44,10 @@ import {
   type ReviewDraftInput,
   type ReviewDraftOutcome,
 } from "@/types/scan";
-import type { Exam } from "@/types/exam";
 import type { AnswerState } from "@/types/result";
+import type { RecentReview } from "@/types/roster";
 import { studentFullName } from "@/types/student";
-import { useReviewPage } from "./use-review-data";
+import { useReviewDetail, useReviewPage } from "./use-review-data";
 import { ScannedImageViewer } from "./scanned-image-viewer";
 type RosterOption = {
   student_code: string;
@@ -49,17 +55,21 @@ type RosterOption = {
   classroom_name: string;
   number: number | null;
 };
-type Media = {
-  processed: string;
-  template: Pick<LockedScanTemplate, "layout_json" | "omr_json">;
-};
+type Media =
+  | { status: "expired" | "cleaning" }
+  | {
+      status?: undefined;
+      processed: string;
+      template: Pick<LockedScanTemplate, "layout_json" | "omr_json">;
+    };
 type ReviewDraft = {
   requestId: string;
   revision: number;
-  name: string;
+  summary: RecentReview;
   corrections: Record<number, Choice | null>;
   identity?: Pick<RosterOption, "student_code" | "full_name" | "number">;
   confirm: boolean;
+  queueOrder?: number;
 };
 const reviewIssues: Record<string, string> = {
   STALE_REVIEW: "ผลถูกแก้ไขจากที่อื่น เปิดผลล่าสุดก่อนนำฉบับร่างไปใช้",
@@ -76,6 +86,15 @@ const reviewIssues: Record<string, string> = {
 function isUnclear(state: AnswerState) {
   return state === "ambiguous" || state === "unreadable";
 }
+function watchWideReview(callback: () => void) {
+  const query = window.matchMedia("(min-width: 1201px)");
+  query.addEventListener("change", callback);
+  return () => query.removeEventListener("change", callback);
+}
+function wideReview() {
+  return window.matchMedia("(min-width: 1201px)").matches;
+}
+const narrowReview = () => false;
 export function ReviewCenter({
   examId,
   initialItemId,
@@ -91,7 +110,6 @@ export function ReviewCenter({
     request,
     readOnly,
     refreshReviews,
-    reviewRevision,
   } = useWorkspace();
   const [activeId, setActiveId] = useState<string | null>(
       initialItemId ?? null,
@@ -134,11 +152,11 @@ export function ReviewCenter({
   const [candidates, setCandidates] = useState<ConfirmationCandidate[]>([]);
   const [selectedScans, setSelectedScans] = useState<string[]>([]);
   const [batchMessage, setBatchMessage] = useState("");
-  const [detail, setDetail] = useState<{
-    review: StoredReview;
-    version: Exam;
-  } | null>(null);
-  const [detailError, setDetailError] = useState("");
+  const wide = useSyncExternalStore(watchWideReview, wideReview, narrowReview);
+  const imageVisible = wide ? !focusAnswers : pane === "image";
+  const queueList = useRef<HTMLDivElement>(null);
+  const answerList = useRef<HTMLDivElement>(null);
+  const queueSequence = useRef(0);
   const remote = useReviewPage({
     view: "queue",
     examId,
@@ -156,6 +174,30 @@ export function ReviewCenter({
   );
   const items = mode === "connected" ? (remote.data?.items ?? []) : demoItems;
   const draftList = Object.entries(drafts);
+  const queued = new Set(
+    draftList
+      .filter(([id, entry]) => entry.confirm && !issues[id])
+      .map(([id]) => id),
+  );
+  const todoRows = items.filter((entry) => !queued.has(entry.id));
+  const doneRows =
+    filter === "needs_review"
+      ? draftList
+          .filter(([id]) => queued.has(id))
+          .sort(([, a], [, b]) => (a.queueOrder ?? 0) - (b.queueOrder ?? 0))
+          .flatMap(([, entry]) => {
+            const row = entry.summary;
+            const name = entry.identity?.full_name ?? row.name;
+            const studentCode = entry.identity?.student_code ?? row.studentCode;
+            return (!examId || row.examId === examId) &&
+              `${studentCode} ${name}`
+                .toLowerCase()
+                .includes(query.trim().toLowerCase())
+              ? [{ ...row, name, studentCode, status: "needs_review" as const }]
+              : [];
+          })
+      : [];
+  const orderedRows = [...todoRows, ...doneRows];
   const draftCount = draftList.length;
   const correctionCount = draftList.reduce(
     (sum, [, draft]) => sum + Object.keys(draft.corrections).length,
@@ -305,49 +347,40 @@ export function ReviewCenter({
   const chosenId =
     activeId && (drafts[activeId] || issues[activeId])
       ? activeId
-      : (items.find((r) => r.id === activeId) ?? items[0])?.id;
+      : remote.loading && !activeId
+        ? undefined
+        : (orderedRows.find((r) => r.id === activeId) ?? orderedRows[0])?.id;
+  const currentPosition = items.findIndex((r) => r.id === chosenId);
+  const nextId =
+    items.slice(currentPosition + 1).find((r) => !queued.has(r.id))?.id ??
+    todoRows.find((r) => r.id !== chosenId)?.id;
+  const detail = useReviewDetail(
+    chosenId,
+    filter === "needs_review" ? nextId : undefined,
+  );
+  const detailError = detail?.error;
   const item =
     mode === "connected"
-      ? detail && detail.review.id === chosenId
-        ? detail.review
-        : undefined
+      ? detail?.data?.review
       : reviews.find((r) => r.id === chosenId);
   const exam =
     mode === "connected"
-      ? item
-        ? detail?.version
-        : undefined
+      ? detail?.data?.version
       : item
         ? getExamVersion(item.examId, item.examVersion)
         : undefined;
+  const itemId = item?.id;
   useEffect(() => {
-    if (mode !== "connected" || !chosenId) return;
-    let active = true;
-    const controller = new AbortController();
-    request(
-      `/api/scan-records?view=detail&id=${encodeURIComponent(chosenId)}`,
-      { signal: controller.signal },
-    )
-      .then(async (r) => {
-        const body = await r.json();
-        if (!r.ok)
-          throw new Error(body.error?.messageTh ?? "โหลดคำตอบไม่สำเร็จ");
-        if (active) {
-          setDetail(body.data);
-          setDetailError("");
-        }
-      })
-      .catch((e) => {
-        if (active && !controller.signal.aborted) {
-          setDetail(null);
-          setDetailError(e instanceof Error ? e.message : "โหลดคำตอบไม่สำเร็จ");
-        }
-      });
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [chosenId, mode, request, reviewRevision]);
+    if (answerList.current) answerList.current.scrollTop = 0;
+    const list = queueList.current;
+    const active = list?.querySelector('[aria-current="true"]');
+    if (!list || !active) return;
+    const row = active.getBoundingClientRect(),
+      bounds = list.getBoundingClientRect();
+    if (row.top < bounds.top) list.scrollTop += row.top - bounds.top;
+    else if (row.bottom > bounds.bottom)
+      list.scrollTop += row.bottom - bounds.bottom;
+  }, [chosenId, itemId]);
   const stored =
     mode === "connected" ? (item as StoredReview | undefined) : undefined;
   const draft = chosenId ? drafts[chosenId] : undefined;
@@ -364,9 +397,18 @@ export function ReviewCenter({
   const unresolved = answers.filter((a) => isUnclear(a.state));
   const visible = showAll
     ? answers
-    : answers.filter((a) => isUnclear(a.state) || a.state === "multiple");
+    : answers.filter(
+        (a) =>
+          isUnclear(a.state) || a.state === "multiple" || a.state === "blank",
+      );
   useEffect(() => {
-    if (!chosenId || mode !== "connected") return;
+    if (
+      !chosenId ||
+      !imageVisible ||
+      mode !== "connected" ||
+      media?.id === chosenId
+    )
+      return;
     const controller = new AbortController();
     request(`/api/scan-records?media=${encodeURIComponent(chosenId)}`, {
       signal: controller.signal,
@@ -386,10 +428,14 @@ export function ReviewCenter({
           });
       });
     return () => controller.abort();
-  }, [chosenId, mode, request, refreshImage]);
+  }, [chosenId, imageVisible, media?.id, mode, request, refreshImage]);
   useEffect(() => {
     if (
       !chosenId ||
+      !imageVisible ||
+      media?.id !== chosenId ||
+      !media.data ||
+      Boolean(media.data.status) ||
       !stored?.originalPath ||
       readOnly ||
       retired.current.has(chosenId)
@@ -417,7 +463,15 @@ export function ReviewCenter({
           notify("ลบภาพต้นฉบับไม่สำเร็จ ภาพตรวจยังเปิดดูได้");
       });
     return () => controller.abort();
-  }, [chosenId, notify, readOnly, refreshImage, request, stored?.originalPath]);
+  }, [
+    chosenId,
+    imageVisible,
+    media,
+    notify,
+    readOnly,
+    request,
+    stored?.originalPath,
+  ]);
   const idDigits =
     stored?.idObservations?.length === 5
       ? [...stored.idObservations].sort((a, b) => a.digit - b.digit)
@@ -487,15 +541,22 @@ export function ReviewCenter({
     draft && stored && draft.revision !== stored.revision,
   );
   const currentMedia = media?.id === chosenId ? media : undefined;
+  const currentPhoto =
+    currentMedia?.data && !currentMedia.data.status
+      ? currentMedia.data
+      : undefined;
 
-  function openScan(id: string) {
+  function selectScan(id: string | null) {
     setActiveId(id);
     setHighlight(undefined);
     setHighlightId(false);
     setZoom(false);
+    setError("");
+  }
+  function openScan(id: string) {
+    selectScan(id);
     setFocusAnswers(false);
     setPane("image");
-    setError("");
   }
   function openDialog(kind: NonNullable<typeof dialog>, trigger: HTMLElement) {
     dialogTrigger.current = trigger;
@@ -510,16 +571,29 @@ export function ReviewCenter({
   ) {
     if (!item || !canEdit) return;
     const requestId = crypto.randomUUID();
+    const queueOrder = change.confirm ? ++queueSequence.current : undefined;
     setSaveMessage("");
     setError("");
     setDrafts((current) => {
       const previous = current[item.id] ?? {
         revision: stored?.revision ?? 1,
-        name: item.name,
+        summary: {
+          id: item.id,
+          examId: item.examId,
+          name: item.name,
+          studentCode: item.studentCode,
+          classroom: item.classroom,
+          reason: item.reason,
+        },
         corrections: {},
         confirm: false,
       };
-      const updated: ReviewDraft = { ...previous, ...change, requestId };
+      const updated: ReviewDraft = {
+        ...previous,
+        ...change,
+        requestId,
+        ...(change.confirm === undefined ? {} : { queueOrder }),
+      };
       const next = { ...current };
       if (
         Object.keys(updated.corrections).length ||
@@ -530,6 +604,19 @@ export function ReviewCenter({
       else delete next[item.id];
       return next;
     });
+  }
+
+  function queueConfirmation(checked: boolean) {
+    changeDraft({ confirm: checked });
+    if (!checked || !canConfirm) return;
+    if (nextId) selectScan(nextId);
+    else if (
+      mode === "connected" &&
+      (queuePage + 1) * 50 < (remote.data?.total ?? 0)
+    ) {
+      setQueuePage(queuePage + 1);
+      selectScan(null);
+    }
   }
 
   function stageCorrections(
@@ -714,7 +801,7 @@ export function ReviewCenter({
               next[outcome.scanId] = {
                 name:
                   drafts[outcome.scanId]?.identity?.full_name ??
-                  drafts[outcome.scanId]?.name ??
+                  drafts[outcome.scanId]?.summary.name ??
                   "กระดาษคำตอบ",
                 reason:
                   reviewIssues[outcome.reason ?? ""] ??
@@ -878,19 +965,23 @@ export function ReviewCenter({
             <option value="voided">ปฏิเสธแล้ว</option>
           </select>
         </label>
-        <label className="review-student-select">
+        <label
+          className="review-student-select"
+          data-queued={Boolean(chosenId && queued.has(chosenId)) || undefined}
+        >
           <span className="sr-only">เลือกกระดาษคำตอบ</span>
           <select
             aria-label="เลือกกระดาษคำตอบ"
             value={chosenId ?? ""}
             onChange={(e) => openScan(e.target.value)}
           >
-            {chosenId && !items.some((r) => r.id === chosenId) && (
+            {chosenId && !orderedRows.some((r) => r.id === chosenId) && (
               <option value={chosenId}>{displayName ?? "กระดาษคำตอบ"}</option>
             )}
-            {items.map((r) => (
+            {orderedRows.map((r) => (
               <option key={r.id} value={r.id}>
                 {r.studentCode || "รอตรวจรหัส"} · {r.name}
+                {queued.has(r.id) ? " · รอบันทึก" : ""}
               </option>
             ))}
           </select>
@@ -985,28 +1076,41 @@ export function ReviewCenter({
                 }}
               />
             </label>
-            <div className="review-queue-list">
-              {items.map((r) => (
-                <button
-                  key={r.id}
-                  className={chosenId === r.id ? "active" : ""}
-                  aria-current={chosenId === r.id ? "true" : undefined}
-                  onClick={() => openScan(r.id)}
-                >
-                  <div>
-                    <strong>{r.name}</strong>
-                    <span>
-                      {r.studentCode || "รอตรวจรหัส"} · {r.classroom}
-                    </span>
-                    <small>
-                      {drafts[r.id]
-                        ? "รอบันทึก"
-                        : r.status === "verified"
-                          ? "ยืนยันแล้ว"
-                          : r.reason}
-                    </small>
-                  </div>
-                </button>
+            <div className="review-queue-list" ref={queueList}>
+              {orderedRows.map((r, index) => (
+                <Fragment key={r.id}>
+                  {doneRows.length > 0 && index === todoRows.length && (
+                    <h3 className="review-queued-heading">
+                      รอบันทึก {doneRows.length} ใบ
+                    </h3>
+                  )}
+                  <button
+                    className={chosenId === r.id ? "active" : ""}
+                    aria-current={chosenId === r.id ? "true" : undefined}
+                    data-queued={queued.has(r.id) || undefined}
+                    onClick={() => openScan(r.id)}
+                  >
+                    <div>
+                      <strong>{r.name}</strong>
+                      <span>
+                        {r.studentCode || "รอตรวจรหัส"} · {r.classroom}
+                      </span>
+                      <small>
+                        {queued.has(r.id) ? (
+                          <>
+                            <Check size={13} aria-hidden="true" /> รอบันทึก
+                          </>
+                        ) : drafts[r.id] && !issues[r.id] ? (
+                          "มีการแก้ไข"
+                        ) : r.status === "verified" ? (
+                          "ยืนยันแล้ว"
+                        ) : (
+                          (issues[r.id]?.reason ?? r.reason)
+                        )}
+                      </small>
+                    </div>
+                  </button>
+                </Fragment>
               ))}
             </div>
             {mode === "connected" && (
@@ -1067,53 +1171,72 @@ export function ReviewCenter({
                     >
                       {zoom ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
                     </button>
-                    {mode === "connected" && (
-                      <button
-                        className="icon-button"
-                        aria-label="โหลดภาพใหม่"
-                        title="โหลดภาพใหม่"
-                        onClick={() => {
-                          setMedia(undefined);
-                          retired.current.delete(item.id);
-                          setRefreshImage((v) => v + 1);
-                        }}
-                      >
-                        <RefreshCw size={16} />
-                      </button>
-                    )}
+                    {mode === "connected" &&
+                      currentMedia?.data?.status !== "expired" && (
+                        <button
+                          className="icon-button"
+                          aria-label="โหลดภาพใหม่"
+                          title="โหลดภาพใหม่"
+                          onClick={() => {
+                            setMedia(undefined);
+                            retired.current.delete(item.id);
+                            setRefreshImage((v) => v + 1);
+                          }}
+                        >
+                          <RefreshCw size={16} />
+                        </button>
+                      )}
                   </div>
                 </div>
-                <div className="review-legend">
-                  <span className="review-mark-key">
-                    <Check size={14} /> เฉลย
-                  </span>
-                  <span className="review-mark-wrong">
-                    <X size={14} /> ฝนผิด
-                  </span>
-                  <span className="review-mark-check">
-                    <CircleHelp size={14} /> ควรตรวจ
-                  </span>
-                  <button
-                    className="text-button"
-                    aria-pressed={showMarks}
-                    onClick={() => setShowMarks(!showMarks)}
-                  >
-                    {showMarks ? "ซ่อนจุดสี" : "แสดงจุดสี"}
-                  </button>
-                </div>
+                {!currentMedia?.data?.status && (
+                  <div className="review-legend">
+                    <span className="review-mark-key">
+                      <Check size={14} /> เฉลย
+                    </span>
+                    <span className="review-mark-wrong">
+                      <X size={14} /> ฝนผิด
+                    </span>
+                    <span className="review-mark-check">
+                      <CircleHelp size={14} /> ควรตรวจ
+                    </span>
+                    <button
+                      className="text-button"
+                      aria-pressed={showMarks}
+                      onClick={() => setShowMarks(!showMarks)}
+                    >
+                      {showMarks ? "ซ่อนวงสี" : "แสดงวงสี"}
+                    </button>
+                  </div>
+                )}
                 <div className="review-paper-view">
                   {currentMedia?.error ? (
                     <Notice tone="error">{currentMedia.error}</Notice>
-                  ) : mode === "demo" || currentMedia?.data ? (
+                  ) : currentMedia?.data?.status ? (
+                    <EmptyState
+                      title={
+                        currentMedia.data.status === "expired"
+                          ? "พ้นระยะเก็บภาพ"
+                          : "กำลังล้างภาพ"
+                      }
+                      description="เปิดดูคำตอบและคะแนนได้จากตาราง"
+                    >
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => setPane("answers")}
+                      >
+                        ดูคำตอบและคะแนน
+                      </button>
+                    </EmptyState>
+                  ) : mode === "demo" || currentPhoto ? (
                     <ScannedImageViewer
                       layout={
-                        currentMedia?.data?.template.layout_json ??
-                        getLayout(exam)
+                        currentPhoto?.template.layout_json ?? getLayout(exam)
                       }
                       centers={
-                        currentMedia?.data?.template.omr_json.centersMm.answers
+                        currentPhoto?.template.omr_json.centersMm.answers
                       }
-                      source={currentMedia?.data?.processed}
+                      source={currentPhoto?.processed}
                       rawAnswers={item.rawAnswers}
                       answerKey={exam.answerKey}
                       slot={stored?.slot ?? 0}
@@ -1339,6 +1462,7 @@ export function ReviewCenter({
                 )}
                 <div
                   className="answer-review-scroll"
+                  ref={answerList}
                   role="region"
                   aria-label="รายการคำตอบ"
                   tabIndex={0}
@@ -1480,7 +1604,7 @@ export function ReviewCenter({
                         checked={draft?.confirm ?? false}
                         disabled={!canEdit || (!canConfirm && !draft?.confirm)}
                         onChange={(event) =>
-                          changeDraft({ confirm: event.target.checked })
+                          queueConfirmation(event.target.checked)
                         }
                       />
                       ยืนยันคะแนนเมื่อบันทึก
@@ -1510,6 +1634,10 @@ export function ReviewCenter({
                 )}
               </section>
             </>
+          ) : chosenId && !detailError ? (
+            <div className="loading-state" role="status">
+              กำลังโหลดคำตอบ…
+            </div>
           ) : (
             <EmptyState
               title="ไม่มีรายการในสถานะนี้"

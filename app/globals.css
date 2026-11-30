@@ -3633,6 +3633,37 @@ svg {
   display: block;
   color: var(--muted);
 }
+.scan-image-cleanup-row,
+.scan-image-holds li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.scan-image-cleanup-row .confirmation-row {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+}
+.scan-image-cleanup-row .text-button,
+.scan-image-holds .text-button {
+  min-height: 36px;
+}
+.scan-image-holds {
+  margin-block: 12px;
+}
+.scan-image-holds summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.scan-image-holds ul {
+  padding: 0;
+  list-style: none;
+  max-height: 28dvh;
+  overflow: auto;
+}
 @media (max-width: 640px) {
   .scan-context-bar {
     flex-wrap: wrap;
@@ -3766,6 +3797,24 @@ svg {
   flex: 1;
   overflow: auto;
 }
+.review-queue-list button[data-queued="true"],
+.review-student-select[data-queued="true"] select {
+  background: var(--amber-light);
+}
+.review-queue-list button[data-queued="true"].active {
+  border-color: var(--amber);
+}
+.review-queue-list button[data-queued="true"] small {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  color: var(--amber);
+}
+.review-queued-heading {
+  margin: 12px 0 5px;
+  font-size: 12px;
+  color: var(--amber);
+}
 .review-task .review-image-panel {
   min-height: 0;
   display: flex;
@@ -3832,36 +3881,34 @@ svg {
   height: 100%;
   width: 100%;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
 }
 .scan-proof > svg {
   display: block;
   height: 100%;
   width: 100%;
+  min-height: 0;
+  flex: 1;
+}
+.proof-alignment-note {
+  display: block;
+  color: var(--amber);
+  text-align: center;
+  padding: 4px 8px;
 }
 .proof-marker[data-mark="key"] {
-  fill: var(--teal);
+  stroke: var(--teal);
 }
 .proof-marker[data-mark="wrong"] {
-  fill: var(--red);
+  stroke: var(--red);
 }
 .proof-marker[data-mark="check"] {
-  fill: var(--amber);
+  stroke: var(--amber);
 }
-.proof-marker circle {
-  stroke: white;
-  stroke-width: 0.18;
-}
-.proof-marker path {
+.proof-marker {
   fill: none;
-  stroke: white;
-  stroke-width: 0.34;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.proof-outline {
-  fill: none;
-  stroke: var(--blue);
-  stroke-width: 0.48;
+  stroke-width: 1.55;
 }
 .scan-proof img {
   height: 100%;

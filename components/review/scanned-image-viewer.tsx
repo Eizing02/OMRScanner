@@ -1,33 +1,129 @@
+import { useEffect, useMemo, useState } from "react";
 import { SheetContent } from "@/components/omr/omr-sheet-preview";
 import {
   answerBubbles,
   resolveGeometry,
   type SheetLayout,
 } from "@/lib/omr/generate-template";
+import { alignEvidenceBubbles, evidenceLeaf } from "@/lib/omr/scan-evidence";
 import { choices, type Exam } from "@/types/exam";
 import type { Observation } from "@/types/result";
 
-type Marker = "key" | "wrong" | "check";
-function AnswerMarker({ x, y, kind }: { x: number; y: number; kind: Marker }) {
-  return (
-    <g
-      transform={`translate(${x} ${y})`}
-      className="proof-marker"
-      data-mark={kind}
-      aria-hidden="true"
-    >
-      <circle r="1.66" />
-      <path
-        d={
-          kind === "key"
-            ? "M-.85 0l.57.55L.9-.6"
-            : kind === "wrong"
-              ? "M-.62-.62L.62.62M.62-.62L-.62.62"
-              : "M-.62-.5a.63.63 0 0 1 1.24 0c0 .5-.62.5-.62.94M0 .98v.04"
+type EvidenceFrame = {
+  source: string;
+  layout: SheetLayout;
+  bubbles: ReturnType<typeof answerBubbles>;
+  slot: number;
+  split: boolean;
+  display: string;
+  width: number;
+  height: number;
+  alignment?: ReturnType<typeof alignEvidenceBubbles>;
+};
+
+function useEvidenceFrame(
+  source: string | undefined,
+  layout: SheetLayout,
+  geometry: ReturnType<typeof resolveGeometry>,
+  bubbles: ReturnType<typeof answerBubbles>,
+  slot: number,
+  split: boolean,
+) {
+  const [frame, setFrame] = useState<EvidenceFrame>();
+  useEffect(() => {
+    if (!source) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let blobUrl: string | undefined;
+    async function readImage(url: string) {
+      try {
+        // Display the same bytes that we calibrate. A zoom never downloads or
+        // reads the pixels again. The signed URL already carries its own access.
+        const response = await fetch(url, { signal, credentials: "omit" });
+        if (!response.ok) throw new Error("EVIDENCE_UNAVAILABLE");
+        const bytes = await response.blob();
+        if (signal.aborted) return;
+        blobUrl = URL.createObjectURL(bytes);
+        const photo = new Image();
+        photo.src = blobUrl;
+        await photo.decode();
+        if (signal.aborted) return;
+        const width = photo.naturalWidth;
+        const height = photo.naturalHeight;
+        const leaf = evidenceLeaf(width, slot, split);
+        let alignment: EvidenceFrame["alignment"];
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = leaf.width;
+          canvas.height = height;
+          try {
+            const context = canvas.getContext("2d", {
+              willReadFrequently: true,
+            });
+            if (context) {
+              context.drawImage(
+                photo,
+                leaf.left,
+                0,
+                leaf.width,
+                height,
+                0,
+                0,
+                leaf.width,
+                height,
+              );
+              alignment = alignEvidenceBubbles(
+                context.getImageData(0, 0, leaf.width, height),
+                geometry,
+                bubbles,
+                leaf.left,
+              );
+            }
+          } finally {
+            canvas.width = canvas.height = 0;
+          }
+        } catch {
+          // The photograph still works when its alignment cannot be measured.
         }
-      />
-    </g>
-  );
+        setFrame({
+          source: url,
+          layout,
+          bubbles,
+          slot,
+          split,
+          display: blobUrl,
+          width,
+          height,
+          alignment,
+        });
+      } catch {
+        if (!signal.aborted)
+          setFrame({
+            source: url,
+            layout,
+            bubbles,
+            slot,
+            split,
+            display: url,
+            width: 0,
+            height: 0,
+          });
+      }
+    }
+    void readImage(source);
+    return () => {
+      controller.abort();
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+    };
+  }, [bubbles, geometry, layout, slot, source, split]);
+  return frame &&
+    frame.source === source &&
+    frame.layout === layout &&
+    frame.bubbles === bubbles &&
+    frame.slot === slot &&
+    frame.split === split
+    ? frame
+    : undefined;
 }
 
 export function ScannedImageViewer({
@@ -57,7 +153,11 @@ export function ScannedImageViewer({
   marks: boolean;
   onError?: () => void;
 }) {
-  const geometry = resolveGeometry(layout);
+  const geometry = useMemo(() => resolveGeometry(layout), [layout]);
+  const bubbles = useMemo(
+    () => centers ?? answerBubbles(layout, geometry),
+    [centers, geometry, layout],
+  );
   const {
     sheetWidth,
     sheetHeight,
@@ -67,131 +167,164 @@ export function ScannedImageViewer({
     idStepY,
     bubbleRadius,
   } = geometry;
-  const offset =
-    twoUp && geometry.sheetsPerPage === 2 && slot === 1 ? sheetWidth : 0;
-  const imageWidth =
-    twoUp && geometry.sheetsPerPage === 2 ? paperWidth : sheetWidth;
-  const bubbles = centers ?? answerBubbles(layout, geometry);
+  const split = twoUp && geometry.sheetsPerPage === 2;
+  const frame = useEvidenceFrame(
+    source,
+    layout,
+    geometry,
+    bubbles,
+    slot,
+    split,
+  );
+  if (source && !frame)
+    return (
+      <div className="loading-state" role="status">
+        กำลังโหลดภาพ…
+      </div>
+    );
+
+  const width = frame?.width || (split ? paperWidth : sheetWidth);
+  const height = frame?.height || sheetHeight;
+  const leaf = frame?.width
+    ? evidenceLeaf(width, slot, split)
+    : { left: split && slot === 1 ? sheetWidth : 0, width: sheetWidth };
+  // Nominal geometry is sufficient to navigate a photo without calibrated rings.
+  const locate =
+    frame?.alignment?.pointAt ??
+    ((x: number, y: number) => ({
+      x: leaf.left + (x * leaf.width) / sheetWidth,
+      y: (y * height) / sheetHeight,
+    }));
   const raw = new Map(rawAnswers.map((answer) => [answer.question, answer]));
-  const byQuestion = new Map(
+  const keyByQuestion = new Map(
     answerKey.map((key) => [key.question, choices.indexOf(key.correct)]),
   );
   const region = highlight
-    ? bubbles.filter((b) => b.question === highlight)
+    ? bubbles.filter((bubble) => bubble.question === highlight)
     : bubbles;
   const idBox = {
     x: idStart.x - bubbleRadius - 2,
     y: idStart.y - bubbleRadius - 2,
-    width: 4 * idStepX + (bubbleRadius + 2) * 2,
-    height: 9 * idStepY + (bubbleRadius + 2) * 2,
+    right: idStart.x + 4 * idStepX + bubbleRadius + 2,
+    bottom: idStart.y + 9 * idStepY + bubbleRadius + 2,
   };
-  const answerBox = region.length
-    ? {
-        x: Math.min(...region.map((b) => b.x)) - 12,
-        y: Math.min(...region.map((b) => b.y)) - 9,
-        right: Math.max(...region.map((b) => b.x)) + 10,
-        bottom: Math.max(...region.map((b) => b.y)) + 9,
-      }
-    : undefined;
-  const zoomBox = highlightId
-    ? {
-        x: idBox.x - 6,
-        y: idBox.y - 6,
-        right: idBox.x + idBox.width + 6,
-        bottom: idBox.y + idBox.height + 6,
-      }
-    : answerBox;
-  const left = zoom && zoomBox ? Math.max(0, zoomBox.x) : 0;
-  const top = zoom && zoomBox ? Math.max(0, zoomBox.y) : 0;
+  const focusBox = highlightId
+    ? idBox
+    : region.length
+      ? {
+          x: Math.min(...region.map((bubble) => bubble.x)) - 11,
+          y: Math.min(...region.map((bubble) => bubble.y)) - 9,
+          right: Math.max(...region.map((bubble) => bubble.x)) + 9,
+          bottom: Math.max(...region.map((bubble) => bubble.y)) + 9,
+        }
+      : undefined;
+  const focus = focusBox && [
+    locate(focusBox.x, focusBox.y),
+    locate(focusBox.right, focusBox.y),
+    locate(focusBox.x, focusBox.bottom),
+    locate(focusBox.right, focusBox.bottom),
+  ];
+  const left =
+    zoom && focus
+      ? Math.max(leaf.left, Math.min(...focus.map((point) => point.x)))
+      : leaf.left;
+  const top =
+    zoom && focus ? Math.max(0, Math.min(...focus.map((point) => point.y))) : 0;
   const right =
-    zoom && zoomBox ? Math.min(sheetWidth, zoomBox.right) : sheetWidth;
+    zoom && focus
+      ? Math.min(
+          leaf.left + leaf.width,
+          Math.max(...focus.map((point) => point.x)),
+        )
+      : leaf.left + leaf.width;
   const bottom =
-    zoom && zoomBox ? Math.min(sheetHeight, zoomBox.bottom) : sheetHeight;
+    zoom && focus
+      ? Math.min(height, Math.max(...focus.map((point) => point.y)))
+      : height;
   const label = highlightId
     ? "ตำแหน่งรหัสนักเรียน"
     : highlight
       ? `ตำแหน่งคำตอบข้อ ${highlight}`
       : "ภาพที่ใช้ตรวจคำตอบ";
+  const positionedCount = frame?.alignment?.rings.size ?? 0;
+
   return (
     <div className="scan-proof">
+      {source && marks && positionedCount < bubbles.length && (
+        <small className="proof-alignment-note" role="status">
+          {positionedCount
+            ? "วงสีบางข้อจัดแนวไม่ได้"
+            : "จัดแนววงสีไม่ได้ ดูคำตอบในตารางได้"}
+        </small>
+      )}
       <svg
-        viewBox={`${offset + left} ${top} ${right - left} ${bottom - top}`}
+        viewBox={`${left} ${top} ${right - left} ${bottom - top}`}
         role="img"
         aria-label={label}
       >
         {source ? (
           <image
-            href={source}
-            width={imageWidth}
-            height={sheetHeight}
+            href={frame?.display}
+            width={width}
+            height={height}
             preserveAspectRatio="none"
             onError={onError}
           />
         ) : (
           <SheetContent layout={layout} qr="" marked={rawAnswers} />
         )}
-        <g transform={`translate(${offset} 0)`}>
-          {highlightId && (
-            <rect className="proof-outline" {...idBox} rx="1.5" />
-          )}
-          {highlight && answerBox && (
-            <rect
-              className="proof-outline"
-              x={answerBox.x + 4}
-              y={answerBox.y + 5}
-              rx="1"
-              width={answerBox.right - answerBox.x - 9}
-              height={answerBox.bottom - answerBox.y - 10}
-            />
-          )}
-          {marks &&
-            bubbles.map((bubble) => {
-              const answer = raw.get(bubble.question);
-              const key = byQuestion.get(bubble.question);
-              const readOption = answer?.choice
-                ? choices.indexOf(answer.choice)
-                : -1;
-              const isLast = bubble.option === layout.choiceCount - 1;
-              const markWrong =
-                answer?.state === "valid" &&
-                readOption === bubble.option &&
-                readOption !== key;
-              const markCandidate =
-                answer?.state === "ambiguous" && readOption === bubble.option;
-              const markMultiple =
-                answer?.state === "multiple" &&
-                (answer.fills?.[bubble.option] ?? 0) >= 55;
-              const markRow =
-                isLast &&
-                (answer?.state === "unreadable" ||
-                  (answer?.state === "ambiguous" && readOption === -1) ||
-                  (answer?.state === "multiple" &&
-                    (answer.fills?.filter((fill) => fill >= 55).length ?? 0) <
-                      2));
-              return (
-                <g
-                  key={`${bubble.question}-${bubble.option}`}
-                  data-question={bubble.question}
-                  data-option={bubble.option}
-                >
-                  {key === bubble.option && (
-                    <AnswerMarker
-                      x={bubble.x + 1.8}
-                      y={bubble.y - 1.6}
-                      kind="key"
-                    />
-                  )}
-                  {(markWrong || markCandidate || markMultiple || markRow) && (
-                    <AnswerMarker
-                      x={bubble.x + (markRow ? 4.35 : 1.8)}
-                      y={bubble.y + 1.55}
-                      kind={markWrong ? "wrong" : "check"}
-                    />
-                  )}
-                </g>
-              );
-            })}
-        </g>
+        {marks &&
+          bubbles.map((bubble) => {
+            const answer = raw.get(bubble.question);
+            const key = keyByQuestion.get(bubble.question);
+            const readOption = answer?.choice
+              ? choices.indexOf(answer.choice)
+              : -1;
+            const uncertain =
+              (answer?.state === "ambiguous" && readOption === bubble.option) ||
+              (answer?.state === "multiple" &&
+                (answer.fills?.[bubble.option] ?? 0) >= 55);
+            const wrong =
+              answer?.state === "valid" &&
+              readOption === bubble.option &&
+              readOption !== key;
+            const kind = uncertain
+              ? "check"
+              : wrong
+                ? "wrong"
+                : key === bubble.option
+                  ? "key"
+                  : undefined;
+            if (!kind) return null;
+
+            const ring = source
+              ? frame?.alignment?.rings.get(bubble)
+              : {
+                  x: bubble.x,
+                  y: bubble.y,
+                  rx: bubbleRadius + 0.24,
+                  ry: bubbleRadius + 0.24,
+                };
+            if (!ring) return null;
+            return (
+              <g
+                key={`${bubble.question}-${bubble.option}`}
+                data-question={bubble.question}
+                data-option={bubble.option}
+                aria-hidden="true"
+              >
+                <ellipse
+                  className="proof-marker"
+                  data-mark={kind}
+                  cx={ring.x}
+                  cy={ring.y}
+                  rx={ring.rx}
+                  ry={ring.ry}
+                  vectorEffect="non-scaling-stroke"
+                />
+              </g>
+            );
+          })}
       </svg>
     </div>
   );

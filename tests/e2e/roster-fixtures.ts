@@ -18,9 +18,13 @@ export async function rosterBrowserFixture(
     ? await signedPairingFixture()
     : await rosterFixture(true, true);
   if (reviewDrafts) {
+    await f.db.exec(
+      `alter table storage.objects add column metadata jsonb not null default '{"size":150000}'`,
+    );
     for (const file of [
       "202611180025_word_score_export.sql",
       "202611300026_review_drafts.sql",
+      "202611300027_scan_evidence_retention.sql",
     ])
       await f.db.exec(await readFile(`supabase/migrations/${file}`, "utf8"));
   }
@@ -57,7 +61,7 @@ export async function rosterBrowserFixture(
       path: url.pathname,
       view: url.searchParams.get("view"),
       action:
-        request.method() === "PATCH"
+        request.method() === "PATCH" || request.method() === "DELETE"
           ? request.postDataJSON()?.action
           : undefined,
     });
@@ -109,7 +113,43 @@ export async function rosterBrowserFixture(
         }
       } else if (url.pathname === "/api/scan-records") {
         const query = Object.fromEntries(url.searchParams);
-        if (request.method() === "PATCH") {
+        if (query.view === "image_cleanup") {
+          data = await f.rpc(actor, "manage_scan_evidence", {
+            school_id: tenant,
+            action: "preview",
+          });
+        } else if (request.method() === "DELETE") {
+          const input = {
+            school_id: tenant,
+            uploadIds: request.postDataJSON().uploadIds,
+          };
+          const { paths } = await f.rpc<{ paths: string[] }>(
+            actor,
+            "manage_scan_evidence",
+            { ...input, action: "begin" },
+          );
+          const removed = await f.asUser(
+            actor,
+            "delete from storage.objects where bucket_id='scan-images' and name=any($1::text[]) returning name",
+            [paths],
+          );
+          const outcome = await f.rpc<object>(actor, "manage_scan_evidence", {
+            ...input,
+            action: "finish",
+          });
+          data = { ...outcome, filesRemoved: removed.rows.length };
+        } else if (
+          request.method() === "PATCH" &&
+          request.postDataJSON().action === "hold_images"
+        ) {
+          const { examId, keep } = request.postDataJSON();
+          data = await f.rpc(actor, "manage_scan_evidence", {
+            school_id: tenant,
+            action: "hold",
+            examId,
+            keep,
+          });
+        } else if (request.method() === "PATCH") {
           const input = request.postDataJSON();
           data = await f.rpc(
             actor,
@@ -129,21 +169,27 @@ export async function rosterBrowserFixture(
             },
           );
         } else if (query.media) {
-          const template = (
-            await f.asUser<{ layout_json: unknown; omr_json: unknown }>(
+          const { removed, ...template } = (
+            await f.asUser<{
+              layout_json: unknown;
+              omr_json: unknown;
+              removed: boolean;
+            }>(
               actor,
-              "select t.layout_json,t.omr_json from public.scan_records s join public.omr_templates t on t.id=s.template_id where s.school_id=$1 and s.id=$2",
+              `select t.layout_json,t.omr_json,${reviewDrafts ? "u.images_removed_at is not null" : "false"} removed from public.scan_records s join public.omr_templates t on t.id=s.template_id join public.scan_uploads u on s.upload_id=u.id where s.school_id=$1 and s.id=$2`,
               [tenant, query.media],
             )
-          ).rows[0];
-          if (!template) throw Error("FORBIDDEN");
-          data = {
-            original: null,
-            processed: evidence
-              ? `data:image/png;base64,${evidence}`
-              : "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVy8AAAAASUVORK5CYII=",
-            template,
-          };
+          ).rows[0] ?? { removed: false };
+          if (!("layout_json" in template)) throw Error("FORBIDDEN");
+          data = removed
+            ? { status: "expired" }
+            : {
+                original: null,
+                processed: evidence
+                  ? `data:image/png;base64,${evidence}`
+                  : "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVy8AAAAASUVORK5CYII=",
+                template,
+              };
         } else {
           if (!query.view) throw Error("Unexpected unscoped scan fetch");
           data = await f.rpc(actor, "get_workspace_read_model", {

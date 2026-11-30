@@ -185,9 +185,11 @@ test("stages edits across students with one write, shows proof marks and removes
     await select.selectOption(reviewed.scanId);
     await expect(table.locator("tbody tr")).toHaveCount(20);
     const proof = page.locator(".scan-proof svg");
-    await expect(
-      proof.locator("[data-question='1'][data-option='0'] [data-mark=key]"),
-    ).toHaveCount(1);
+    const keyRing = proof.locator(
+      "[data-question='1'][data-option='0'] ellipse[data-mark=key]",
+    );
+    await expect(keyRing).toHaveCount(1);
+    await expect(keyRing).toHaveCSS("fill", "none");
     await expect(
       proof.locator("[data-question='1'][data-option='1'] [data-mark=wrong]"),
     ).toHaveCount(1);
@@ -197,18 +199,35 @@ test("stages edits across students with one write, shows proof marks and removes
     await expect(
       proof.locator("[data-question='2'] [data-mark=check]"),
     ).toHaveCount(1);
+    await expect(
+      proof.locator("[data-question='2'][data-option='0'] ellipse"),
+    ).toHaveCount(1);
     await page.screenshot({
       path: ".impeccable/review/review-batch-connected.png",
       fullPage: true,
     });
     const originalView = await proof.getAttribute("viewBox");
+    const ringCenter = await keyRing.getAttribute("cx");
     await page.getByRole("button", { name: "ดูภาพข้อ 2", exact: true }).click();
     await expect(proof).not.toHaveAttribute("viewBox", originalView!);
     await page.getByRole("button", { name: "ดูทั้งใบ", exact: true }).click();
     await expect(proof).toHaveAttribute("viewBox", originalView!);
-    await page.getByRole("button", { name: "ซ่อนจุดสี", exact: true }).click();
+    await expect(keyRing).toHaveAttribute("cx", ringCenter!);
+    await page.getByRole("button", { name: "ซ่อนวงสี", exact: true }).click();
     await expect(proof.locator("[data-mark]")).toHaveCount(0);
-    await page.getByRole("button", { name: "แสดงจุดสี", exact: true }).click();
+    await page.getByRole("button", { name: "แสดงวงสี", exact: true }).click();
+    const onlyReview = page.getByRole("button", {
+      name: "เฉพาะที่ควรตรวจ",
+      exact: true,
+    });
+    await onlyReview.click();
+    const blankChoice = page.getByRole("button", {
+      name: "ไม่ตอบ ข้อ 2",
+      exact: true,
+    });
+    await blankChoice.click();
+    await expect(blankChoice).toHaveAttribute("aria-pressed", "true");
+    await onlyReview.click();
     for (const question of [1, 2])
       await page
         .getByRole("group", { name: "เลือกคำตอบข้อ " + question, exact: true })
@@ -217,7 +236,17 @@ test("stages edits across students with one write, shows proof marks and removes
     const confirm = page.getByRole("checkbox", {
       name: "ยืนยันคะแนนเมื่อบันทึก",
     });
-    await confirm.check();
+    await confirm.click();
+    await expect(select).toHaveValue(removed.scanId);
+    const queue = page.locator(".review-queue-list");
+    await expect(
+      queue.getByRole("heading", { name: "รอบันทึก 1 ใบ" }),
+    ).toBeVisible();
+    await expect(queue.getByRole("button").last()).toHaveAttribute(
+      "data-queued",
+      "true",
+    );
+    await expect(queue.getByRole("button").last()).toContainText("รอบันทึก");
     // The second sheet must preserve the first draft even with a different filter.
     await page
       .getByRole("textbox", { name: "ค้นหารายการตรวจสอบ" })
@@ -289,6 +318,78 @@ test("stages edits across students with one write, shows proof marks and removes
       ).rows[0],
     ).toEqual({ reason: "ครูยืนยันนำภาพออกจากคิวตรวจ" });
     expect(runtimeErrors).toEqual([]);
+  } finally {
+    await f.db.close();
+  }
+});
+
+test("previews retained scan images, honors a hold and keeps the confirmed score", async ({
+  page,
+}) => {
+  const f = await rosterBrowserFixture(page, teacherA, false, true);
+  try {
+    const { scanId } = await f.exam(0);
+    await f.confirm(scanId);
+    await f.db.query(
+      "update scan_records set confirmed_at=now()-interval '31 days' where id=$1",
+      [scanId],
+    );
+    await page.goto("/settings");
+    const trigger = page.getByRole("button", { name: "ตรวจรายการล้างภาพ" });
+    await trigger.click();
+    const dialog = page.getByRole("dialog", { name: "ล้างภาพสแกน" });
+    const remove = dialog.getByRole("button", { name: "ยืนยันล้างภาพ" });
+    await expect(remove).toBeDisabled();
+    await expect(
+      dialog.getByText(/พ้นระยะเก็บภาพ · 1 ไฟล์ · 150 KB/),
+    ).toBeVisible();
+    expect(f.requests.filter(({ method }) => method === "DELETE")).toHaveLength(
+      0,
+    );
+
+    for (const viewport of [
+      { width: 390, height: 844 },
+      { width: 768, height: 1024 },
+    ]) {
+      await page.setViewportSize(viewport);
+      const box = await dialog.boundingBox();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(viewport.width);
+      expect(
+        (
+          await new AxeBuilder({ page })
+            .include(".dialog-content")
+            .withTags(["wcag2a", "wcag2aa", "wcag21aa"])
+            .analyze()
+        ).violations,
+      ).toEqual([]);
+    }
+    await dialog.getByRole("button", { name: "เก็บภาพชุดนี้" }).click();
+    await expect(dialog.getByText("ไม่มีภาพที่ล้างได้ตอนนี้")).toBeVisible();
+    await dialog.getByText("ชุดสอบที่เก็บภาพต่อ (1)").click();
+    await dialog.getByRole("button", { name: "ใช้ระยะเก็บปกติ" }).click();
+    await dialog.getByRole("checkbox", { name: /พ้นระยะเก็บภาพ/ }).check();
+    await expect(dialog.getByText("เลือก 1 ไฟล์ · 150 KB")).toBeVisible();
+    await remove.click();
+    await expect(dialog.getByText("ไม่มีภาพที่ล้างได้ตอนนี้")).toBeVisible();
+    expect(
+      f.requests.filter(({ action }) => action === "cleanup_images"),
+    ).toHaveLength(1);
+    await dialog.getByRole("button", { name: "ปิด", exact: true }).click();
+    await expect(trigger).toBeFocused();
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.goto(`/review?item=${scanId}`);
+    await page
+      .getByRole("combobox", { name: "สถานะผลสแกน" })
+      .selectOption("verified");
+    await expect(
+      page.getByText("พ้นระยะเก็บภาพ", { exact: true }),
+    ).toBeVisible();
+    const result = await f.db.query(
+      "select status,score::integer from exam_results where scan_id=$1",
+      [scanId],
+    );
+    expect(result.rows[0]).toMatchObject({ status: "confirmed", score: 20 });
   } finally {
     await f.db.close();
   }

@@ -26,6 +26,7 @@ import {
 } from "@/types/school";
 import { DEFAULT_SCHOOL_LOGO } from "@/lib/omr/logo-image";
 import { MathQuestSettings } from "@/components/integrations/mathquest-settings";
+import { ScanImageRetention } from "@/components/review/scan-image-retention";
 
 const statusLabels: Record<AccessStatus, string> = {
   pending: "รออนุมัติ",
@@ -125,6 +126,7 @@ export default function Settings() {
           key={`${branding.school}:${JSON.stringify(settings)}`}
           branding={branding}
         />
+        <ScanImageRetention />
         {auth.access?.role === "owner" && mode === "connected" && !readOnly && (
           <UserAccessManager />
         )}

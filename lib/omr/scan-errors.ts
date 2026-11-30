@@ -1,5 +1,11 @@
 import { ApiError } from "@/lib/supabase/api";
 const messages: Record<string, [string, number]> = {
+  SCAN_UPLOAD_EXPIRED: ["ภาพเดิมพ้นเวลาลองส่ง กรุณาสแกนใบนี้ใหม่", 409],
+  SCAN_EVIDENCE_STALE: ["รายการภาพเปลี่ยนแล้ว กรุณาตรวจรายการอีกครั้ง", 409],
+  SCAN_EVIDENCE_CLEANUP_PENDING: [
+    "การล้างภาพยังไม่เสร็จ เปิดรายการเพื่อทำต่อได้",
+    503,
+  ],
   DUPLICATE_SCAN: [
     "มีผลสแกนของนักเรียนนี้แล้ว หากจะแทนที่ผลที่ยังไม่ยืนยัน ให้ระบุเหตุผล",
     409,

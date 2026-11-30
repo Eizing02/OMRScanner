@@ -185,3 +185,15 @@ export type StoredReview = ReviewItem & {
   paper: "single" | "a4";
   idObservations: DigitRead[];
 };
+
+export type ScanImageCleanupPreview = {
+  items: {
+    uploadId: string;
+    examId: string | null;
+    title: string;
+    kind: "unused" | "expired" | "resume";
+    files: number;
+    bytes: number;
+  }[];
+  heldExams: { examId: string; title: string }[];
+};
