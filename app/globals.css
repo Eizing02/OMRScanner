@@ -3870,6 +3870,143 @@ svg {
 .review-task .answer-review-table .badge {
   font-size: 11px;
 }
+.inline-choice-buttons {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.inline-choice-buttons button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px 6px;
+  border-radius: 7px;
+  border: 1px solid var(--control-line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+}
+.inline-choice-buttons button:hover:not(:disabled):not(.selected) {
+  background: var(--blue-light);
+  border-color: var(--blue);
+  color: var(--blue);
+}
+.inline-choice-buttons button.selected {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #fff;
+}
+.inline-choice-buttons button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.id-diagnostic-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--amber-light);
+}
+.id-digit-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.id-digit-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--amber);
+}
+.id-digit-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.id-digit-pill.ok {
+  background: var(--teal-light);
+  color: var(--teal);
+  border: 1px solid #9bd6ca;
+}
+.id-digit-pill.miss {
+  background: var(--surface);
+  color: var(--amber);
+  border: 1px dashed var(--amber);
+}
+.id-diagnostic-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.identify-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.identify-roster-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+.identify-roster-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.identify-roster-row:hover {
+  border-color: var(--blue);
+  background: var(--blue-light);
+}
+.identify-roster-row.selected {
+  border-color: var(--blue);
+  background: var(--blue);
+  color: #fff;
+}
+.identify-roster-row strong {
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.identify-roster-row span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.identify-roster-row small {
+  font-size: 11px;
+  opacity: 0.85;
+  flex-shrink: 0;
+}
 .review-task[data-focus="answers"] .review-workspace {
   grid-template-columns: minmax(0, 1fr);
 }

@@ -26,7 +26,7 @@ import { isPortraitA4Template } from "@/lib/omr/school-grid";
 import { warpCanvas } from "@/lib/omr/perspective-canvas";
 import { compressScanBlob, retainCaptureBlob } from "@/lib/omr/compress-image";
 import { startCameraLoop } from "@/lib/omr/camera-loop";
-import { captureCameraFrame } from "@/lib/omr/camera-capture";
+import { captureCameraFrame, captureCameraStill } from "@/lib/omr/camera-capture";
 import { scannerPhase } from "@/lib/omr/scanner-state";
 import { templateOverlay } from "@/lib/omr/template-overlay";
 import {
@@ -37,12 +37,13 @@ import {
 } from "@/lib/omr/scan-batch";
 import {
   captureGeometry,
-  assessPaperQuality,
+  assessCanvasPaperQuality,
   advanceCaptureStability,
   alignCanvasMarkers,
   fiducialTargetZones,
   detectLiveFiducials,
   extrapolateSheetQuadFromFiducials,
+  fiducialSourceResolutionError,
   warpCanvasFromFiducials,
 } from "@/lib/omr/capture-quality";
 import { Notice, Badge, PageHeading, Modal } from "@/components/ui/primitives";
@@ -154,6 +155,7 @@ export function Scanner({ examId }: { examId?: string }) {
     epoch = useRef(0),
     mounted = useRef(true);
   const fired = useRef(false),
+    triedStillForPaper = useRef(false),
     nextQualityCheck = useRef(0);
   const [capturing, setCapturing] = useState(false);
   const [engineName, setEngineName] = useState<Detector["engine"] | "loading">(
@@ -320,6 +322,8 @@ export function Scanner({ examId }: { examId?: string }) {
   }, [quad, auto, template, single, live]);
   function stop() {
     epoch.current++;
+    fired.current = false;
+    setCapturing(false);
     stream.current?.getTracks().forEach((t) => t.stop());
     stream.current = null;
     cancelLoop.current?.();
@@ -331,6 +335,8 @@ export function Scanner({ examId }: { examId?: string }) {
     const hide = () => {
       if (document.hidden) {
         epoch.current++;
+        fired.current = false;
+        setCapturing(false);
         stream.current?.getTracks().forEach((t) => t.stop());
         stream.current = null;
         cancelLoop.current?.();
@@ -516,6 +522,16 @@ export function Scanner({ examId }: { examId?: string }) {
       }
     }
   }
+  function sampleFiducialRaster(canvas: HTMLCanvasElement) {
+    const probe = (fiducialFrame.current ??= document.createElement("canvas"));
+    const scale = Math.min(1, 1440 / Math.max(canvas.width, canvas.height));
+    probe.width = Math.max(1, Math.round(canvas.width * scale));
+    probe.height = Math.max(1, Math.round(canvas.height * scale));
+    const ctx = probe.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(canvas, 0, 0, probe.width, probe.height);
+    return ctx.getImageData(0, 0, probe.width, probe.height);
+  }
   async function accept(
     canvas: HTMLCanvasElement,
     automaticCrop?: HTMLCanvasElement,
@@ -547,20 +563,8 @@ export function Scanner({ examId }: { examId?: string }) {
     // Check 4-corner fiducials on uploaded photos/screenshots (including full-bleed crops).
     let detectedOuter: Quad | null = null;
     try {
-      const probe = (fiducialFrame.current ??=
-        document.createElement("canvas"));
-      const pScale = Math.min(1, 1440 / Math.max(canvas.width, canvas.height));
-      probe.width = Math.max(1, Math.round(canvas.width * pScale));
-      probe.height = Math.max(1, Math.round(canvas.height * pScale));
-      const pctx = probe.getContext("2d", { willReadFrequently: true });
-      if (pctx) {
-        pctx.drawImage(canvas, 0, 0, probe.width, probe.height);
-        const raw = pctx.getImageData(0, 0, probe.width, probe.height);
-        const raster = {
-          width: probe.width,
-          height: probe.height,
-          data: raw.data,
-        };
+      const raster = sampleFiducialRaster(canvas);
+      if (raster) {
         let fid = detectLiveFiducials(raster, singleRef.current);
         let singleDetected = singleRef.current;
         if (!fid.quad && !manualPaper.current) {
@@ -606,6 +610,57 @@ export function Scanner({ examId }: { examId?: string }) {
       })
       .catch(() => undefined);
   }
+  async function retryFiducialStill(
+    template: LockedScanTemplate,
+    paper: { width: number; height: number; single: boolean },
+    cameraEpoch: number,
+  ) {
+    const still = await captureCameraStill(
+      stream.current?.getVideoTracks()[0],
+    );
+    if (!still) return null;
+    let crop: HTMLCanvasElement | undefined;
+    let accepted = false;
+    try {
+      if (!mounted.current || cameraEpoch !== epoch.current) return null;
+      const { canvas } = still;
+      const raster = sampleFiducialRaster(canvas);
+      const markers = raster
+        ? detectLiveFiducials(raster, paper.single).quad
+        : null;
+      // A phone can crop or rotate its still differently from its video.
+      if (
+        !markers ||
+        fiducialSourceResolutionError(
+          markers,
+          canvas.width,
+          canvas.height,
+          paper.width,
+          paper.height,
+        )
+      )
+        return null;
+      crop = warpCanvasFromFiducials(
+        canvas,
+        markers,
+        paper.width,
+        paper.height,
+        paper.single,
+      );
+      orientAndReadCanvasQr(crop, paper.single);
+      if (assessCanvasPaperQuality(crop, template, paper.single)) return null;
+      accepted = true;
+      return { ...still, crop };
+    } catch {
+      // Keep the video quality hint when a still is unavailable or unsuitable.
+      return null;
+    } finally {
+      if (!accepted) {
+        still.canvas.width = still.canvas.height = 0;
+        if (crop) crop.width = crop.height = 0;
+      }
+    }
+  }
   async function instantFiducialCapture(
     v: HTMLVideoElement,
     markerQuad: Quad,
@@ -626,13 +681,14 @@ export function Scanner({ examId }: { examId?: string }) {
     )
       return;
     fired.current = true;
-    const fullCanvas = document.createElement("canvas");
+    const videoCanvas = document.createElement("canvas");
     let processed: HTMLCanvasElement | null = null;
+    let still: Awaited<ReturnType<typeof retryFiducialStill>> = null;
     let committed = false;
     try {
-      fullCanvas.width = v.videoWidth;
-      fullCanvas.height = v.videoHeight;
-      const fctx = fullCanvas.getContext("2d");
+      videoCanvas.width = v.videoWidth;
+      videoCanvas.height = v.videoHeight;
+      const fctx = videoCanvas.getContext("2d");
       if (!fctx) throw new Error("อ่านภาพจากกล้องไม่ได้");
       fctx.drawImage(v, 0, 0);
 
@@ -646,7 +702,7 @@ export function Scanner({ examId }: { examId?: string }) {
         : 297;
       const initH = singleMode && initW === 210 ? 297 : 210;
       processed = warpCanvasFromFiducials(
-        fullCanvas,
+        videoCanvas,
         markerQuad,
         initW,
         initH,
@@ -693,7 +749,7 @@ export function Scanner({ examId }: { examId?: string }) {
       if (targetW !== initW || targetH !== initH) {
         processed.width = processed.height = 0;
         processed = warpCanvasFromFiducials(
-          fullCanvas,
+          videoCanvas,
           markerQuad,
           targetW,
           targetH,
@@ -702,22 +758,34 @@ export function Scanner({ examId }: { examId?: string }) {
         orientAndReadCanvasQr(processed, singleMode);
       }
 
-      // Step 3: Verify sharpness and optical quality on this exact flattened frame.
-      const pctx = processed.getContext("2d");
-      if (!pctx) throw new Error("อ่านภาพหลังปรับมุมไม่ได้");
-      const quality = assessPaperQuality(
-        pctx.getImageData(0, 0, processed.width, processed.height),
-        locked,
-        singleMode,
-      );
-      if (quality) {
+      // Rectification enlarges pixels. Measure detail in the native image first.
+      const quality =
+        fiducialSourceResolutionError(
+          markerQuad,
+          videoCanvas.width,
+          videoCanvas.height,
+          targetW,
+          targetH,
+        ) ?? assessCanvasPaperQuality(processed, locked, singleMode);
+      if (quality && !triedStillForPaper.current) {
+        triedStillForPaper.current = true;
+        setCapturing(true);
+        still = await retryFiducialStill(
+          locked,
+          { width: targetW, height: targetH, single: singleMode },
+          cameraEpoch,
+        );
+      }
+      if (
+        !mounted.current ||
+        cameraEpoch !== epoch.current ||
+        !autoRef.current
+      )
+        return;
+      if (quality && !still) {
         nextQualityCheck.current = Date.now() + 140;
         setStatus("unstable");
-        setCaptureHint(
-          quality.includes("ยังไม่ชัด")
-            ? "ล็อกครบ 4 มุม ✓ · กำลังจับโฟกัสให้คมชัด…"
-            : quality,
-        );
+        setCaptureHint(quality);
         return;
       }
 
@@ -730,9 +798,12 @@ export function Scanner({ examId }: { examId?: string }) {
       setStatus("ready");
       setFromCamera(true);
 
+      const sourceFrame = still?.canvas ?? videoCanvas;
+      const rectified = still?.crop ?? processed;
       if (continuousRef.current) {
-        const processedBlob = await compressScanBlob(processed, 1800);
-        const original = await retainCaptureBlob(fullCanvas);
+        const processedBlob = await compressScanBlob(rectified, 1800);
+        const original =
+          still?.originalBlob ?? (await retainCaptureBlob(sourceFrame));
         if (
           !mounted.current ||
           cameraEpoch !== epoch.current ||
@@ -758,7 +829,7 @@ export function Scanner({ examId }: { examId?: string }) {
         void drainQueue();
       } else {
         committed = true;
-        await accept(fullCanvas, processed, locked);
+        await accept(sourceFrame, rectified, locked);
       }
     } catch (e) {
       if (!mounted.current || cameraEpoch !== epoch.current) return;
@@ -772,12 +843,18 @@ export function Scanner({ examId }: { examId?: string }) {
       if (msg.includes("ชุดสอบที่เปิด") || msg.includes("ฐานข้อมูล"))
         setError(msg);
     } finally {
-      if (!committed) {
-        fullCanvas.width = fullCanvas.height = 0;
+      if (!committed || still) {
+        videoCanvas.width = videoCanvas.height = 0;
         if (processed) processed.width = processed.height = 0;
       }
-      fired.current = false;
-      if (mounted.current) setCapturing(false);
+      if (!committed && still) {
+        still.canvas.width = still.canvas.height = 0;
+        still.crop.width = still.crop.height = 0;
+      }
+      if (cameraEpoch === epoch.current || committed) {
+        fired.current = false;
+        if (mounted.current) setCapturing(false);
+      }
     }
   }
   async function capture(automatic = false) {
@@ -824,16 +901,7 @@ export function Scanner({ examId }: { examId?: string }) {
         singlePaper,
       );
       alignCanvasMarkers(warped, locked, singlePaper);
-      const ctx = warped.getContext("2d");
-      if (!ctx) {
-        warped.width = warped.height = 0;
-        throw new Error("อ่านภาพไม่ได้ ใช้ปุ่มถ่ายภาพได้");
-      }
-      const quality = assessPaperQuality(
-        ctx.getImageData(0, 0, warped.width, warped.height),
-        locked,
-        singlePaper,
-      );
+      const quality = assessCanvasPaperQuality(warped, locked, singlePaper);
       if (quality) {
         warped.width = warped.height = 0;
         throw new Error(quality);
@@ -968,6 +1036,7 @@ export function Scanner({ examId }: { examId?: string }) {
     setReceipt([]);
     scanRequest.current = null;
     fired.current = false;
+    triedStillForPaper.current = false;
     nextQualityCheck.current = 0;
     setProgress(0);
     setStatus("searching");
@@ -1074,11 +1143,11 @@ export function Scanner({ examId }: { examId?: string }) {
               return;
 
             // Paper removal re-arming: requires markers absent across 3 frames.
-            if (fiducials.count === 0) {
-              paperRearm.current.observe(false);
-            } else if (
+            const paperPresent = fiducials.count > 0;
+            if (!paperPresent) triedStillForPaper.current = false;
+            if (
               continuousRef.current &&
-              !paperRearm.current.observe(true)
+              !paperRearm.current.observe(paperPresent)
             ) {
               setLiveLocks([false, false, false, false]);
               setLiveCorners([null, null, null, null]);

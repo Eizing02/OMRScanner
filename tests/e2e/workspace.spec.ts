@@ -85,7 +85,7 @@ test("Thai workspace: real rendered evidence, responsive layouts, accessibility"
   }
   expect(findings).toEqual([]);
 });
-test("create demo exam, fix with reason, verify, PDF download", async ({
+test("create demo exam, fix without reason, verify, PDF download", async ({
   page,
 }) => {
   await page.goto("/exams/new");
@@ -107,13 +107,10 @@ test("create demo exam, fix with reason, verify, PDF download", async ({
   await expect(page).toHaveURL(/omr-generate/);
   await page.goto("/review");
   await page
-    .getByRole("button", { name: "แก้คำตอบข้อ 7", exact: true })
+    .getByRole("group", { name: "เลือกคำตอบข้อ 7" })
+    .getByRole("button", { name: "ก", exact: true })
     .click();
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.getByRole("button", { name: "บันทึก" })).toBeDisabled();
-  await dialog.getByRole("button", { name: "ก", exact: true }).click();
-  await dialog.getByLabel("เหตุผล").fill("ตรวจภาพต้นฉบับแล้วพบรอยฝนชัดเจน");
-  await dialog.getByRole("button", { name: "บันทึก" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "ยืนยันคะแนน" }).click();
   await page
     .getByRole("dialog")

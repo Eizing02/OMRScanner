@@ -8,6 +8,7 @@ import {
   ApiError,
 } from "@/lib/supabase/api";
 import {
+  defaultReviewReason,
   reviewInputSchema,
   batchReviewSchema,
   setTokenSchema,
@@ -422,11 +423,13 @@ export async function PATCH(request: Request) {
     if (!parsed.success)
       throw new ApiError(
         "INVALID_REVIEW",
-        "ตรวจข้อมูลและระบุเหตุผลก่อนบันทึก",
+        parsed.error.issues[0]?.message ?? "ตรวจข้อมูลให้ครบถ้วนก่อนบันทึก",
         422,
       );
+    const reason =
+      parsed.data.reason || defaultReviewReason(parsed.data.action);
     const result = await db.rpc("review_scan", {
-      input: { ...parsed.data, school_id: schoolId },
+      input: { ...parsed.data, reason, school_id: schoolId },
     });
     if (result.error) throw scanDatabaseError(result.error.message);
     return json(result.data);

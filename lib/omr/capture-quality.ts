@@ -14,6 +14,16 @@ import {
 import type { LockedScanTemplate } from "@/types/scan";
 import { resolveGeometry } from "./generate-template";
 
+const minSourcePixelsPerMm = 3.2;
+const fiducialInsetMm = 7.5;
+
+function pixelSideLengths(quad: Quad, width: number, height: number) {
+  return quad.map((point, index) => {
+    const next = quad[(index + 1) % 4];
+    return Math.hypot((point.x - next.x) * width, (point.y - next.y) * height);
+  });
+}
+
 /** Conservative capture gates, not an accuracy certification. Recalibrate
  * against physical paper/device images before changing these thresholds. */
 export function captureGeometry(
@@ -29,12 +39,7 @@ export function captureGeometry(
   )
     return "ให้เห็นขอบกระดาษครบทั้ง 4 มุม";
   if (polygonArea(quad) < 0.28) return "ขยับกล้องให้ใกล้กระดาษขึ้น";
-  const sides = quad.map((p, i) =>
-    Math.hypot(
-      (p.x - quad[(i + 1) % 4].x) * width,
-      (p.y - quad[(i + 1) % 4].y) * height,
-    ),
-  );
+  const sides = pixelSideLengths(quad, width, height);
   const ratio = (sides[0] + sides[2]) / (sides[1] + sides[3]);
   const paperWidth = single ? (portraitA4 ? 210 : 148.5) : 297;
   const paperHeight = single && portraitA4 ? 297 : 210;
@@ -50,10 +55,29 @@ export function captureGeometry(
   )
     return "ถือกล้องให้ขนานกระดาษ และเลือกขนาดกระดาษให้ตรง";
   if (
-    Math.min(sides[0], sides[2]) / paperWidth < 3.2 ||
-    Math.min(sides[1], sides[3]) / paperHeight < 3.2
+    Math.min(sides[0], sides[2]) / paperWidth < minSourcePixelsPerMm ||
+    Math.min(sides[1], sides[3]) / paperHeight < minSourcePixelsPerMm
   )
     return "ขยับใกล้ขึ้น ภาพยังละเอียดไม่พอ";
+  return null;
+}
+
+/** Check physical detail before stretching the camera sample to template pixels. */
+export function fiducialSourceResolutionError(
+  quad: Quad,
+  width: number,
+  height: number,
+  sheetWidth: number,
+  sheetHeight: number,
+) {
+  const [top, right, bottom, left] = pixelSideLengths(quad, width, height);
+  if (
+    Math.min(top, bottom) / (sheetWidth - 2 * fiducialInsetMm) <
+      minSourcePixelsPerMm ||
+    Math.min(left, right) / (sheetHeight - 2 * fiducialInsetMm) <
+      minSourcePixelsPerMm
+  )
+    return "ขยับกล้องให้ใกล้ขึ้น เพื่อให้เห็นวงฝนชัด";
   return null;
 }
 
@@ -160,8 +184,39 @@ export function assessPaperQuality(
     );
     if (answers.sharpness < 35 || answers.ink < 0.002)
       return "ภาพคำตอบยังไม่ชัด ถือให้นิ่งหรือถ่ายใหม่";
+
+    // The printed circles establish sharpness independently in each ID column.
+    // A clear but blank or multiply-marked ID can still go to teacher review.
+    const padding = g.bubbleRadius + 0.5;
+    for (let digit = 0; digit < 5; digit++) {
+      const x = g.idStart.x + digit * g.idStepX;
+      const column = luminanceQuality(
+        leaf,
+        (g.idStart.y - padding) * sy,
+        (g.idStart.y + 9 * g.idStepY + padding) * sy,
+        (x - padding) * sx,
+        (x + padding) * sx,
+      );
+      if (column.sharpness < 35 || column.ink < 0.002)
+        return "ภาพรหัสนักเรียนยังไม่ชัด ถือให้นิ่งหรือถ่ายใหม่";
+    }
   }
   return printed ? null : "ยังไม่พบกระดาษคำตอบ";
+}
+
+export function assessCanvasPaperQuality(
+  canvas: HTMLCanvasElement,
+  template: LockedScanTemplate,
+  single: boolean,
+) {
+  const ctx = canvas.getContext("2d");
+  return ctx
+    ? assessPaperQuality(
+        ctx.getImageData(0, 0, canvas.width, canvas.height),
+        template,
+        single,
+      )
+    : "อ่านภาพหลังปรับมุมไม่ได้";
 }
 
 export function advanceCaptureStability(
@@ -893,11 +948,11 @@ export function extrapolateSheetQuadFromFiducials(
   const d = p1.y - p0.y + g * p1.y,
     e = p3.y - p0.y + h * p3.y,
     f = p0.y;
-  const spanX = sheetWidth - 15,
-    spanY = sheetHeight - 15;
+  const spanX = sheetWidth - 2 * fiducialInsetMm,
+    spanY = sheetHeight - 2 * fiducialInsetMm;
   const map = (mx: number, my: number): Point => {
-    const u = (mx - 7.5) / spanX,
-      v = (my - 7.5) / spanY;
+    const u = (mx - fiducialInsetMm) / spanX,
+      v = (my - fiducialInsetMm) / spanY;
     const w = g * u + h * v + 1;
     return {
       x: Math.max(0, Math.min(1, (a * u + b * v + c) / w)),
@@ -990,10 +1045,10 @@ export function warpRasterFromFiducials(
   const outH = Math.round(outW * (single ? 210 / 148.5 : 210 / 297));
   const sx = outW / sheetWidth,
     sy = outH / sheetHeight;
-  const x0 = 7.5 * sx,
-    x1 = (sheetWidth - 7.5) * sx;
-  const y0 = 7.5 * sy,
-    y1 = (sheetHeight - 7.5) * sy;
+  const x0 = fiducialInsetMm * sx,
+    x1 = (sheetWidth - fiducialInsetMm) * sx;
+  const y0 = fiducialInsetMm * sy,
+    y1 = (sheetHeight - fiducialInsetMm) * sy;
   const spanX = x1 - x0,
     spanY = y1 - y0;
 

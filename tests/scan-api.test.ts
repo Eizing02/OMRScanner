@@ -472,6 +472,76 @@ describe("scan HTTP boundary with real compressed QR/OMR pixels", () => {
       input: { ...command, school_id: "20000000-0000-4000-8000-000000000099" },
     });
   });
+  it("allows answer correction and student identification without typing a reason, while requiring a reason for reject", async () => {
+    const patch = (body: unknown) =>
+      new Request("http://localhost/api/scan-records", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    mock.rpc.mockResolvedValue({ data: { id: examId, revision: 2 }, error: null });
+    expect(
+      (
+        await PATCH(
+          patch({
+            scanId: examId,
+            revision: 1,
+            action: "correct",
+            question: 7,
+            choice: "B",
+            reason: "",
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(mock.rpc).toHaveBeenLastCalledWith("review_scan", {
+      input: {
+        scanId: examId,
+        revision: 1,
+        action: "correct",
+        question: 7,
+        choice: "B",
+        reason: "ครูตรวจเลือกคำตอบจากภาพสแกน",
+        school_id: "20000000-0000-4000-8000-000000000099",
+      },
+    });
+    expect(
+      (
+        await PATCH(
+          patch({
+            scanId: examId,
+            revision: 2,
+            action: "identify",
+            studentCode: "02074",
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(mock.rpc).toHaveBeenLastCalledWith("review_scan", {
+      input: {
+        scanId: examId,
+        revision: 2,
+        action: "identify",
+        studentCode: "02074",
+        reason: "ครูระบุตัวนักเรียนจากภาพสแกน",
+        school_id: "20000000-0000-4000-8000-000000000099",
+      },
+    });
+    mock.rpc.mockClear();
+    expect(
+      (
+        await PATCH(
+          patch({
+            scanId: examId,
+            revision: 3,
+            action: "reject",
+            reason: "",
+          }),
+        )
+      ).status,
+    ).toBe(422);
+    expect(mock.rpc).not.toHaveBeenCalled();
+  });
   it("validates public QR payloads without accepting unrelated QR links", async () => {
     expect(
       (

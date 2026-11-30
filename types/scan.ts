@@ -44,6 +44,13 @@ export const scanInputSchema = z
         message: "ระบุเหตุผลก่อนแทนที่ผลที่ยังไม่ยืนยัน",
       });
   });
+export function defaultReviewReason(
+  action: "correct" | "identify" | "confirm" | "reject",
+) {
+  if (action === "correct") return "ครูตรวจเลือกคำตอบจากภาพสแกน";
+  if (action === "identify") return "ครูระบุตัวนักเรียนจากภาพสแกน";
+  return "";
+}
 export const reviewInputSchema = z
   .object({
     scanId: z.uuid(),
@@ -58,7 +65,7 @@ export const reviewInputSchema = z
     reason: z.string().trim().max(500).default(""),
   })
   .superRefine((v, ctx) => {
-    if (v.action !== "confirm" && v.reason.length < 3)
+    if (v.action === "reject" && v.reason.length < 3)
       ctx.addIssue({
         code: "custom",
         message: "กรุณาระบุเหตุผลอย่างน้อย 3 ตัวอักษร",

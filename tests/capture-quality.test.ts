@@ -6,12 +6,14 @@ import {
   assessPaperQuality,
   alignRasterMarkers,
   detectLiveFiducials,
+  fiducialSourceResolutionError,
   warpRasterFromFiducials,
 } from "@/lib/omr/capture-quality";
 import { orientAndReadFlattenedQr } from "@/lib/omr/scan-qr";
 import { readOpticalMarks } from "@/lib/omr/detect-bubbles";
+import type { SheetLayout } from "@/lib/omr/generate-template";
 import sharp from "sharp";
-import { captureFixture } from "./capture-fixture";
+import { captureFixture, defocusIdColumn } from "./capture-fixture";
 import type { Quad } from "@/lib/omr/camera-geometry";
 const a4: Quad = [
   { x: 0.1, y: 0.05 },
@@ -70,6 +72,50 @@ describe("auto-capture gates (heuristics, not physical accuracy claims)", () => 
       "คำตอบยังไม่ชัด",
     );
   });
+  it.each([
+    { printStyle: "school-v2", paperMode: "auto" },
+    { printStyle: "school-grid", paperMode: "auto" },
+    { printStyle: "school-grid-portrait", paperMode: "full" },
+  ] satisfies Partial<SheetLayout>[])(
+    "requires sharp printed ID bubbles even when QR and answers are clear on $printStyle",
+    async (layout) => {
+      const { image, template } = await captureFixture(layout);
+      const blurred = await defocusIdColumn(image, template, 4);
+      const jpeg = await sharp(blurred).jpeg({ quality: 85 }).toBuffer();
+      const { data, info } = await sharp(jpeg)
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      const paper = {
+        width: info.width,
+        height: info.height,
+        data: new Uint8ClampedArray(data),
+      };
+      const read = readOpticalMarks(paper, template);
+      expect(read.studentCode).toBeNull();
+      expect(read.digits.map((digit) => digit.value)).toEqual([
+        0, 2, 0, 7, null,
+      ]);
+      expect(read.answers.every((answer) => answer.state === "valid")).toBe(true);
+      expect(assessPaperQuality(paper, template, true)).toContain(
+        "รหัสนักเรียนยังไม่ชัด",
+      );
+    },
+  );
+  it("accepts a sharp sheet with an unmarked ID for teacher review", async () => {
+    const { image, template } = await captureFixture({}, "");
+    const { data, info } = await sharp(image)
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const paper = {
+      width: info.width,
+      height: info.height,
+      data: new Uint8ClampedArray(data),
+    };
+    expect(readOpticalMarks(paper, template).studentCode).toBeNull();
+    expect(assessPaperQuality(paper, template, true)).toBeNull();
+  });
   it("requires correct paper shape, all corners inside frame and enough native pixels", () => {
     expect(captureGeometry(a4, 1920, 1200, false)).toBeNull();
     expect(captureGeometry(a4, 1920, 1200, true)).toContain("ขนาน");
@@ -83,6 +129,45 @@ describe("auto-capture gates (heuristics, not physical accuracy claims)", () => 
       ),
     ).toContain("4 มุม");
   });
+  it.each([
+    [148.5, 210],
+    [210, 297],
+    [297, 210],
+  ])(
+    "checks detail in the source frame for %s × %s mm even when the warp upsizes it",
+    (sheetWidth, sheetHeight) => {
+      const width = 1200;
+      const height = 1600;
+      const markers = (pixelsPerMm: number): Quad => {
+        const x = ((sheetWidth - 15) * pixelsPerMm) / width / 2;
+        const y = ((sheetHeight - 15) * pixelsPerMm) / height / 2;
+        return [
+          { x: 0.5 - x, y: 0.5 - y },
+          { x: 0.5 + x, y: 0.5 - y },
+          { x: 0.5 + x, y: 0.5 + y },
+          { x: 0.5 - x, y: 0.5 + y },
+        ];
+      };
+      expect(
+        fiducialSourceResolutionError(
+          markers(2.5),
+          width,
+          height,
+          sheetWidth,
+          sheetHeight,
+        ),
+      ).toContain("ขยับกล้อง");
+      expect(
+        fiducialSourceResolutionError(
+          markers(3.6),
+          width,
+          height,
+          sheetWidth,
+          sheetHeight,
+        ),
+      ).toBeNull();
+    },
+  );
   it("requires five consecutive eligible stable frames, resets on motion or missing QR/quality, and caps progress", () => {
     let progress = 0;
     for (let i = 0; i < 5; i++)

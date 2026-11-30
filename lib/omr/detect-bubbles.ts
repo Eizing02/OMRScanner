@@ -58,6 +58,86 @@ export function classifyFills(fills: number[]) {
     confidence: 0,
   };
 }
+function pixelLuminance(image: Raster, px: number, py: number) {
+  const i = (py * image.width + px) * 4;
+  return (
+    image.data[i] * 0.2126 +
+    image.data[i + 1] * 0.7152 +
+    image.data[i + 2] * 0.0722
+  );
+}
+
+/** Estimate local paper-white luminance around a bubble or marker using the
+ * 80th percentile of a surrounding ring so grid lines or adjacent filled
+ * bubbles do not drag down the paper background reference. */
+function localPaperThreshold(
+  image: Raster,
+  x: number,
+  y: number,
+  innerRadius: number,
+) {
+  const rMin = innerRadius * 1.55;
+  const rMax = innerRadius * 2.55;
+  const rMin2 = rMin * rMin;
+  const rMax2 = rMax * rMax;
+  const x0 = Math.max(0, Math.floor(x - rMax));
+  const x1 = Math.min(image.width - 1, Math.ceil(x + rMax));
+  const y0 = Math.max(0, Math.floor(y - rMax));
+  const y1 = Math.min(image.height - 1, Math.ceil(y + rMax));
+  const step = rMax > 14 ? 2 : 1;
+  const samples: number[] = [];
+  for (let py = y0; py <= y1; py += step) {
+    const dy2 = (py - y) ** 2;
+    for (let px = x0; px <= x1; px += step) {
+      const d2 = (px - x) ** 2 + dy2;
+      if (d2 < rMin2 || d2 > rMax2) continue;
+      samples.push(pixelLuminance(image, px, py));
+    }
+  }
+  if (!samples.length) return 155;
+  samples.sort((a, b) => a - b);
+  const paperWhite = samples[Math.floor(samples.length * 0.8)] ?? 255;
+  return Math.max(40, Math.min(162, Math.round(paperWhite * 0.635)));
+}
+
+/** Refine a verified 3×3 mm corner marker's dark centroid within a bounded
+ * window so minor residual shift, scale, or keystone error does not offset
+ * the 5-digit student ID or answer bubbles. */
+function refineMarkerCenter(
+  image: Raster,
+  expectedX: number,
+  expectedY: number,
+  scale: number,
+  threshold: number,
+) {
+  const searchRadius = Math.max(3, Math.round(scale * 2.1));
+  const maxShift = scale * 1.5;
+  const x0 = Math.max(0, Math.floor(expectedX - searchRadius));
+  const x1 = Math.min(image.width - 1, Math.ceil(expectedX + searchRadius));
+  const y0 = Math.max(0, Math.floor(expectedY - searchRadius));
+  const y1 = Math.min(image.height - 1, Math.ceil(expectedY + searchRadius));
+  let sumW = 0,
+    sumX = 0,
+    sumY = 0;
+  for (let py = y0; py <= y1; py++) {
+    for (let px = x0; px <= x1; px++) {
+      const w = threshold - pixelLuminance(image, px, py);
+      if (w > 0) {
+        sumW += w;
+        sumX += px * w;
+        sumY += py * w;
+      }
+    }
+  }
+  if (sumW <= 0) return { x: expectedX, y: expectedY };
+  const cx = sumX / sumW;
+  const cy = sumY / sumW;
+  if (Math.hypot(cx - expectedX, cy - expectedY) > maxShift) {
+    return { x: expectedX, y: expectedY };
+  }
+  return { x: cx, y: cy };
+}
+
 export function readOpticalMarks(
   image: Raster,
   template: LockedScanTemplate,
@@ -71,25 +151,46 @@ export function readOpticalMarks(
     throw new Error(
       "สัดส่วนภาพไม่ตรงกับกระดาษ เลือก A4 ทั้งแผ่นหรือครึ่งแผ่นให้ถูกต้อง",
     );
-  if (Math.min(sx, sy) < 3.2)
+  const scale = Math.min(sx, sy);
+  if (scale < 3.2)
     throw new Error("ภาพละเอียดไม่พอ กรุณาถ่ายกระดาษให้ใกล้ขึ้น");
-  const sample = (x: number, y: number) =>
-    fillPercentage(image, x * sx, y * sy, 1.8 * Math.min(sx, sy) * 0.76);
   // Registration markers are required evidence that this is the entire sheet,
   // not a QR crop or a page stretched to an arbitrary bounding rectangle.
+  const markerRadius = 0.65 * scale;
+  const refinedMarkers: { x: number; y: number }[] = [];
   for (const { x, y } of g.markers) {
-    if (
-      fillPercentage(
-        image,
-        (x + 1.5) * sx,
-        (y + 1.5) * sy,
-        0.65 * Math.min(sx, sy),
-      ) < 55
-    )
+    const mx = (x + 1.5) * sx;
+    const my = (y + 1.5) * sy;
+    const markerThreshold = localPaperThreshold(image, mx, my, 1.5 * scale);
+    if (fillPercentage(image, mx, my, markerRadius, markerThreshold) < 55)
       throw new Error(
         "จุดจัดแนวไม่ครบ กรุณาปรับมุมให้รวมทั้งกระดาษและจุดดำทั้ง 4 มุม",
       );
+    refinedMarkers.push(
+      refineMarkerCenter(image, mx, my, scale, markerThreshold),
+    );
   }
+  const [mTL, mTR, mBL, mBR] = refinedMarkers;
+  const markerSpanX = g.markers[1].x - g.markers[0].x;
+  const markerSpanY = g.markers[2].y - g.markers[0].y;
+  const mapPoint = (xMm: number, yMm: number) => {
+    const u = (xMm - (g.markers[0].x + 1.5)) / markerSpanX;
+    const v = (yMm - (g.markers[0].y + 1.5)) / markerSpanY;
+    const w00 = (1 - u) * (1 - v);
+    const w10 = u * (1 - v);
+    const w01 = (1 - u) * v;
+    const w11 = u * v;
+    return {
+      x: w00 * mTL.x + w10 * mTR.x + w01 * mBL.x + w11 * mBR.x,
+      y: w00 * mTL.y + w10 * mTR.y + w01 * mBL.y + w11 * mBR.y,
+    };
+  };
+  const bubbleRadius = 1.8 * scale * 0.76;
+  const sample = (xMm: number, yMm: number) => {
+    const pt = mapPoint(xMm, yMm);
+    const threshold = localPaperThreshold(image, pt.x, pt.y, bubbleRadius);
+    return fillPercentage(image, pt.x, pt.y, bubbleRadius, threshold);
+  };
   const digits = Array.from({ length: 5 }, (_, digit) => {
     const fills = omr.centersMm.id
       .filter((b) => b.digit === digit)

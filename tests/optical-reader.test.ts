@@ -12,6 +12,7 @@ import {
 } from "@/lib/omr/generate-template";
 import { createSetIdentity } from "@/lib/omr/qr";
 import type { LockedScanTemplate } from "@/types/scan";
+import { captureFixture } from "./capture-fixture";
 function fixture(full = false, questionCount = 20, choiceCount: 4 | 5 = 4) {
   const layout = {
       ...defaultLayout,
@@ -128,6 +129,69 @@ describe("optical reader and QR", () => {
     expect((await createSetIdentity(classic)).token).not.toBe(
       (await createSetIdentity(compact)).token,
     );
+  });
+  it("reads student ID and answers under shadow gradient and slight alignment shift", async () => {
+    for (const overrides of [
+      { printStyle: "school-v2" as const, paperMode: "auto" as const },
+      { printStyle: "school-grid" as const, paperMode: "auto" as const },
+      { printStyle: "school-grid-portrait" as const, paperMode: "full" as const },
+    ]) {
+      const { image, template } = await captureFixture(overrides, "02074");
+      const { data, info } = await sharp(image)
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+
+      // 1) Heavy left-side hand/phone shadow (paper luminance ~115 on ID side, ~240 on right)
+      const shadowed = new Uint8ClampedArray(data);
+      for (let y = 0; y < info.height; y++) {
+        for (let x = 0; x < info.width; x++) {
+          const factor = 0.45 + 0.5 * (x / info.width);
+          const idx = (y * info.width + x) * 4;
+          shadowed[idx] = Math.round(shadowed[idx] * factor);
+          shadowed[idx + 1] = Math.round(shadowed[idx + 1] * factor);
+          shadowed[idx + 2] = Math.round(shadowed[idx + 2] * factor);
+        }
+      }
+      const shadowRead = readOpticalMarks(
+        { width: info.width, height: info.height, data: shadowed },
+        template,
+      );
+      expect(shadowRead.studentCode).toBe("02074");
+      expect(
+        shadowRead.answers.every((a) => a.state === "valid" && a.choice === "A"),
+      ).toBe(true);
+
+      // 2) Residual ~0.9 mm horizontal and ~0.8 mm vertical alignment shift
+      const g = resolveGeometry(template.layout_json);
+      const dx = Math.round(0.9 * (info.width / g.sheetWidth));
+      const dy = Math.round(0.8 * (info.height / g.sheetHeight));
+      const shifted = new Uint8ClampedArray(info.width * info.height * 4).fill(
+        255,
+      );
+      for (let y = 0; y < info.height; y++) {
+        const sy = y - dy;
+        if (sy < 0 || sy >= info.height) continue;
+        for (let x = 0; x < info.width; x++) {
+          const sx = x - dx;
+          if (sx < 0 || sx >= info.width) continue;
+          const src = (sy * info.width + sx) * 4;
+          const dst = (y * info.width + x) * 4;
+          shifted[dst] = data[src];
+          shifted[dst + 1] = data[src + 1];
+          shifted[dst + 2] = data[src + 2];
+          shifted[dst + 3] = 255;
+        }
+      }
+      const shiftRead = readOpticalMarks(
+        { width: info.width, height: info.height, data: shifted },
+        template,
+      );
+      expect(shiftRead.studentCode).toBe("02074");
+      expect(
+        shiftRead.answers.every((a) => a.state === "valid" && a.choice === "A"),
+      ).toBe(true);
+    }
   });
   it.runIf(process.env.PRINT_QA_ARTIFACTS === "true")(
     "reads real PDF rasterized Thai letters as blank; identifies both students",

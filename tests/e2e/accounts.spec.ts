@@ -1,6 +1,8 @@
 import { test, expect, type Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
-import { captureFixture } from "../capture-fixture";
+import sharp from "sharp";
+import { readOpticalMarks } from "@/lib/omr/detect-bubbles";
+import { captureFixture, defocusIdColumn } from "../capture-fixture";
 const userA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
   userB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const schoolA = "11111111-1111-4111-8111-111111111111",
@@ -139,7 +141,7 @@ async function fixtures(
   });
 }
 
-test("auto capture locks QR first, stops the camera, supports retake and saves processed pixels only", async ({
+test("auto capture recovers a blurred student ID from a still, supports retake and saves processed pixels only", async ({
   page,
 }) => {
   await fixtures(page, () => access());
@@ -149,6 +151,7 @@ test("auto capture locks QR first, stops the camera, supports retake and saves p
       legacyDownloads.push(request.url());
   });
   const { image, template } = await captureFixture();
+  const blurredVideo = await defocusIdColumn(image, template, 4);
   let posted: Record<string, unknown> | null = null;
   await page.route("**/api/scan-records**", async (route) => {
     if (route.request().method() === "POST") {
@@ -161,8 +164,23 @@ test("auto capture locks QR first, stops the camera, supports retake and saves p
         },
       ).formData();
       posted = JSON.parse(String(form.get("metadata")));
-      expect(form.get("processed")).toBeInstanceOf(Blob);
-      expect((form.get("processed") as Blob).size).toBeGreaterThan(1000);
+      const processed = form.get("processed") as Blob;
+      expect(processed).toBeInstanceOf(Blob);
+      const { data, info } = await sharp(
+        Buffer.from(await processed.arrayBuffer()),
+      )
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      const read = readOpticalMarks(
+        {
+          width: info.width,
+          height: info.height,
+          data: new Uint8ClampedArray(data),
+        },
+        template,
+      );
+      expect(read.studentCode).toBe("02074");
       await new Promise((resolve) => setTimeout(resolve, 1100));
       return route.fulfill({
         json: {
@@ -189,7 +207,7 @@ test("auto capture locks QR first, stops the camera, supports retake and saves p
     });
   });
   await page.addInitScript(
-    async (png) => {
+    async ({ stillPng, previewPng }) => {
       const canvas = document.createElement("canvas");
       canvas.width = 1200;
       canvas.height = 1600;
@@ -197,9 +215,11 @@ test("auto capture locks QR first, stops the camera, supports retake and saves p
       ctx.fillStyle = "#273642";
       ctx.fillRect(0, 0, 1200, 1600);
       const image = new Image();
-      image.src = png;
-      await image.decode();
-      ctx.drawImage(image, 150, 160, 900, 1273);
+      image.src = stillPng;
+      const preview = new Image();
+      preview.src = previewPng;
+      await Promise.all([image.decode(), preview.decode()]);
+      ctx.drawImage(preview, 150, 160, 900, 1273);
       // Deliberately different still FOV/size: reusing video corners would fail.
       Object.defineProperty(window, "ImageCapture", {
         configurable: true,
@@ -232,13 +252,16 @@ test("auto capture locks QR first, stops the camera, supports retake and saves p
                 .every((track) => track.readyState === "ended")
             )
               clearInterval(frames);
-            else ctx.drawImage(image, 150, 160, 900, 1273);
+            else ctx.drawImage(preview, 150, 160, 900, 1273);
           }, 100);
           return media;
         },
       });
     },
-    `data:image/png;base64,${image.toString("base64")}`,
+    {
+      stillPng: `data:image/png;base64,${image.toString("base64")}`,
+      previewPng: `data:image/png;base64,${blurredVideo.toString("base64")}`,
+    },
   );
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/scan");
@@ -503,7 +526,10 @@ test("continuous scanning keeps the camera live, retains failed images, retries 
       new CustomEvent("test-paper-presence", { detail: false }),
     ),
   );
-  await page.waitForTimeout(1600);
+  await expect(page.locator(".camera-status")).toContainText(
+    "วางจุดดำทั้ง 4 มุมให้อยู่ในกรอบมุมจอ",
+    { timeout: 15000 },
+  );
   await page.evaluate(() =>
     window.dispatchEvent(
       new CustomEvent("test-paper-presence", { detail: true }),
