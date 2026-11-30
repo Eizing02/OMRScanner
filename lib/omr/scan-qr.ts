@@ -206,3 +206,137 @@ export async function detectBrowserSetQr(
     if (!scratch) frame.width = frame.height = 0;
   }
 }
+
+export function rotateRaster180(image: Raster): Raster {
+  const total = image.width * image.height;
+  const out = new Uint8ClampedArray(total * 4);
+  for (let i = 0; i < total; i++) {
+    const src = (total - 1 - i) * 4;
+    const dst = i * 4;
+    out[dst] = image.data[src];
+    out[dst + 1] = image.data[src + 1];
+    out[dst + 2] = image.data[src + 2];
+    out[dst + 3] = image.data[src + 3];
+  }
+  return { width: image.width, height: image.height, data: out };
+}
+
+function cropSubRaster(
+  image: Raster,
+  x0: number,
+  y0: number,
+  w: number,
+  h: number,
+): Raster {
+  const sx = Math.max(0, Math.floor(x0)),
+    sy = Math.max(0, Math.floor(y0));
+  const sw = Math.max(1, Math.min(image.width - sx, Math.ceil(w))),
+    sh = Math.max(1, Math.min(image.height - sy, Math.ceil(h)));
+  const data = new Uint8ClampedArray(sw * sh * 4);
+  for (let row = 0; row < sh; row++) {
+    const srcStart = ((sy + row) * image.width + sx) * 4;
+    data.set(image.data.subarray(srcStart, srcStart + sw * 4), row * sw * 4);
+  }
+  return { width: sw, height: sh, data };
+}
+
+function qrAngle(qr: SetQrRead) {
+  return Math.atan2(
+    qr.location.topRightCorner.y - qr.location.topLeftCorner.y,
+    qr.location.topRightCorner.x - qr.location.topLeftCorner.x,
+  );
+}
+
+/** Reads QR from an already-flattened sheet, auto-correcting 180° upside-down sheets. */
+export function orientAndReadFlattenedQr(
+  image: Raster,
+  single: boolean,
+): {
+  token: string | null;
+  raster: Raster;
+  rotated180: boolean;
+  twoUp: boolean;
+} {
+  const inspectLeaf = (leaf: Raster) => {
+    const topRight = cropSubRaster(
+      leaf,
+      leaf.width * 0.5,
+      leaf.height * 0.05,
+      leaf.width * 0.49,
+      leaf.height * 0.36,
+    );
+    const upright = readSetQrDetails(topRight);
+    if (upright && Math.abs(qrAngle(upright)) <= 0.35) {
+      return { token: upright.token, upsideDown: false };
+    }
+    const bottomLeft = cropSubRaster(
+      leaf,
+      leaf.width * 0.01,
+      leaf.height * 0.59,
+      leaf.width * 0.49,
+      leaf.height * 0.36,
+    );
+    const inverted = readSetQrDetails(bottomLeft);
+    if (inverted && Math.abs(qrAngle(inverted)) >= Math.PI * 0.65) {
+      return { token: inverted.token, upsideDown: true };
+    }
+    const full = readSetQrDetails(leaf);
+    if (!full) return null;
+    if (Math.abs(qrAngle(full)) >= Math.PI * 0.65)
+      return { token: full.token, upsideDown: true };
+    if (Math.abs(qrAngle(full)) <= 0.35)
+      return { token: full.token, upsideDown: false };
+    return null;
+  };
+
+  if (!single) {
+    const half = Math.floor(image.width / 2);
+    const left = inspectLeaf(rasterRegion(image, 0, half));
+    const right = inspectLeaf(rasterRegion(image, half, image.width - half));
+    const found = left ?? right ?? inspectLeaf(image);
+    if (!found)
+      return { token: null, raster: image, rotated180: false, twoUp: false };
+    const raster = found.upsideDown ? rotateRaster180(image) : image;
+    return {
+      token: found.token,
+      raster,
+      rotated180: found.upsideDown,
+      twoUp: Boolean(left && right),
+    };
+  }
+
+  const singleRead = inspectLeaf(image);
+  if (!singleRead)
+    return { token: null, raster: image, rotated180: false, twoUp: false };
+  const raster = singleRead.upsideDown ? rotateRaster180(image) : image;
+  return {
+    token: singleRead.token,
+    raster,
+    rotated180: singleRead.upsideDown,
+    twoUp: false,
+  };
+}
+
+export function orientAndReadCanvasQr(
+  canvas: HTMLCanvasElement,
+  single: boolean,
+): { token: string | null; rotated180: boolean; twoUp: boolean } {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx || !canvas.width || !canvas.height)
+    return { token: null, rotated180: false, twoUp: false };
+  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const result = orientAndReadFlattenedQr(
+    { width: canvas.width, height: canvas.height, data: pixels.data },
+    single,
+  );
+  if (result.rotated180) {
+    const out = ctx.createImageData(canvas.width, canvas.height);
+    out.data.set(result.raster.data);
+    ctx.putImageData(out, 0, 0);
+  }
+  return {
+    token: result.token,
+    rotated180: result.rotated180,
+    twoUp: result.twoUp,
+  };
+}

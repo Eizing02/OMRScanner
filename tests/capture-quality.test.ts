@@ -5,7 +5,10 @@ import {
   luminanceQuality,
   assessPaperQuality,
   alignRasterMarkers,
+  detectLiveFiducials,
+  warpRasterFromFiducials,
 } from "@/lib/omr/capture-quality";
+import { orientAndReadFlattenedQr } from "@/lib/omr/scan-qr";
 import { readOpticalMarks } from "@/lib/omr/detect-bubbles";
 import sharp from "sharp";
 import { captureFixture } from "./capture-fixture";
@@ -168,5 +171,276 @@ describe("auto-capture gates (heuristics, not physical accuracy claims)", () => 
     expect(assessPaperQuality(missingRefined.raster, template, true)).toContain(
       "จุดดำ",
     );
+  });
+  it("locks 4 corner fiducials on a white paper stack (92% Fit-to-Page) and auto-corrects 180° upside-down sheets", async () => {
+    const { image, template } = await captureFixture();
+    const toRaster = async (buffer: Buffer) => {
+      const { data, info } = await sharp(buffer)
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      return {
+        width: info.width,
+        height: info.height,
+        data: new Uint8ClampedArray(data),
+      };
+    };
+
+    // Simulate a 92%-scaled ("Fit to Page") sheet resting on a white stack of papers,
+    // rotated 180° upside down — zero outer paper-edge contrast!
+    const shrunkInverted = await sharp(image)
+      .rotate(180)
+      .resize(Math.round(900 * 0.92), Math.round(1273 * 0.92))
+      .png()
+      .toBuffer();
+    const sceneBuf = await sharp({
+      create: {
+        width: 1200,
+        height: 1600,
+        channels: 4,
+        background: { r: 248, g: 248, b: 248, alpha: 1 },
+      },
+    })
+      .composite([{ input: shrunkInverted, left: 186, top: 214 }])
+      .png()
+      .toBuffer();
+
+    const liveFrame = await toRaster(sceneBuf);
+    const fiducials = detectLiveFiducials(liveFrame, true);
+    expect(fiducials.count).toBe(4);
+    expect(fiducials.quad).not.toBeNull();
+
+    const flattened = warpRasterFromFiducials(
+      liveFrame,
+      fiducials.quad!,
+      148.5,
+      210,
+      true,
+    );
+    const oriented = orientAndReadFlattenedQr(flattened, true);
+    expect(oriented.token).toBe(template.set_token);
+    expect(oriented.rotated180).toBe(true);
+    expect(assessPaperQuality(oriented.raster, template, true)).toBeNull();
+
+    const read = readOpticalMarks(oriented.raster, template);
+    expect(read.studentCode).toBe("02074");
+    expect(
+      read.answers.every((a) => a.choice === "A" && a.state === "valid"),
+    ).toBe(true);
+  });
+  it("handles diverse capture modes: full/tight screenshots, 3D perspective skew, roll tilt, zoom in/out, shadow gradient, and 2-up A4", async () => {
+    const { image, template } = await captureFixture({}, "02074");
+    const { image: rightSheet } = await captureFixture({}, "00005");
+    const toRaster = async (buffer: Buffer) => {
+      const { data, info } = await sharp(buffer)
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      return {
+        width: info.width,
+        height: info.height,
+        data: new Uint8ClampedArray(data),
+      };
+    };
+    const baseSheet = await toRaster(image);
+
+    const verifySingleCapture = (scene: {
+      width: number;
+      height: number;
+      data: Uint8ClampedArray;
+    }) => {
+      const fid = detectLiveFiducials(scene, true);
+      expect(fid.count).toBe(4);
+      expect(fid.quad).not.toBeNull();
+      const flat = warpRasterFromFiducials(scene, fid.quad!, 148.5, 210, true);
+      const qr = orientAndReadFlattenedQr(flat, true);
+      expect(qr.token).toBe(template.set_token);
+      expect(assessPaperQuality(qr.raster, template, true)).toBeNull();
+      const marks = readOpticalMarks(qr.raster, template);
+      expect(marks.studentCode).toBe("02074");
+      expect(
+        marks.answers.every((a) => a.choice === "A" && a.state === "valid"),
+      ).toBe(true);
+    };
+
+    // 1. Direct full-bleed PDF screenshot (no outer desk background at all)
+    verifySingleCapture(baseSheet);
+
+    // 2. Tightly-cropped screenshot (outer 24px / ~4mm white margin trimmed off all 4 sides!)
+    const tightCrop = await sharp(image)
+      .extract({ left: 24, top: 24, width: 900 - 48, height: 1273 - 48 })
+      .png()
+      .toBuffer();
+    verifySingleCapture(await toRaster(tightCrop));
+
+    // 3. Close-up shot (~95% of camera frame)
+    const closeUp = await sharp({
+      create: {
+        width: 950,
+        height: 1340,
+        channels: 4,
+        background: { r: 42, g: 52, b: 65, alpha: 1 },
+      },
+    })
+      .composite([{ input: image, left: 25, top: 33 }])
+      .jpeg({ quality: 85 })
+      .toBuffer();
+    verifySingleCapture(await toRaster(closeUp));
+
+    // 4. Zoomed-out handheld portrait phone shot (~56% width on 1080×1920)
+    const zoomedOutSheet = await sharp(image).resize(620, 877).png().toBuffer();
+    const zoomedOut = await sharp({
+      create: {
+        width: 1080,
+        height: 1920,
+        channels: 4,
+        background: { r: 235, g: 232, b: 225, alpha: 1 },
+      },
+    })
+      .composite([{ input: zoomedOutSheet, left: 230, top: 520 }])
+      .jpeg({ quality: 85 })
+      .toBuffer();
+    verifySingleCapture(await toRaster(zoomedOut));
+
+    // 5. Roll-rotated shot (+12° tilt on light desk)
+    const rotatedSheet = await sharp(image)
+      .rotate(12, { background: { r: 230, g: 234, b: 240, alpha: 1 } })
+      .png()
+      .toBuffer();
+    const rotMeta = await sharp(rotatedSheet).metadata();
+    const rotatedScene = await sharp({
+      create: {
+        width: (rotMeta.width ?? 1160) + 160,
+        height: (rotMeta.height ?? 1440) + 160,
+        channels: 4,
+        background: { r: 230, g: 234, b: 240, alpha: 1 },
+      },
+    })
+      .composite([{ input: rotatedSheet, left: 80, top: 80 }])
+      .png()
+      .toBuffer();
+    verifySingleCapture(await toRaster(rotatedScene));
+
+    // 6. 3D Perspective trapezoid skew + uneven phone shadow gradient across bottom-right!
+    const camW = 1200,
+      camH = 1600;
+    const camData = new Uint8ClampedArray(camW * camH * 4);
+    // Sheet corners in camera: top narrower & tilted, bottom wider
+    const dst: Quad = [
+      { x: 0.19 * camW, y: 0.13 * camH },
+      { x: 0.82 * camW, y: 0.16 * camH },
+      { x: 0.91 * camW, y: 0.89 * camH },
+      { x: 0.09 * camW, y: 0.86 * camH },
+    ];
+    // Inverse homography from camera pixel (cx, cy) -> sheet (u, v) in [0,1]^2
+    const [q0, q1, q2, q3] = dst;
+    const dx1 = q1.x - q2.x,
+      dx2 = q3.x - q2.x,
+      dx3 = q0.x - q1.x + q2.x - q3.x;
+    const dy1 = q1.y - q2.y,
+      dy2 = q3.y - q2.y,
+      dy3 = q0.y - q1.y + q2.y - q3.y;
+    const det = dx1 * dy2 - dx2 * dy1;
+    const hg = (dx3 * dy2 - dx2 * dy3) / det,
+      hh = (dx1 * dy3 - dx3 * dy1) / det;
+    const m = [
+      [q1.x - q0.x + hg * q1.x, q3.x - q0.x + hh * q3.x, q0.x],
+      [q1.y - q0.y + hg * q1.y, q3.y - q0.y + hh * q3.y, q0.y],
+      [hg, hh, 1],
+    ];
+    const invDet =
+      m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+      m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+      m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    const inv = [
+      [
+        (m[1][1] * m[2][2] - m[1][2] * m[2][1]) / invDet,
+        (m[0][2] * m[2][1] - m[0][1] * m[2][2]) / invDet,
+        (m[0][1] * m[1][2] - m[0][2] * m[1][1]) / invDet,
+      ],
+      [
+        (m[1][2] * m[2][0] - m[1][0] * m[2][2]) / invDet,
+        (m[0][0] * m[2][2] - m[0][2] * m[2][0]) / invDet,
+        (m[0][2] * m[1][0] - m[0][0] * m[1][2]) / invDet,
+      ],
+      [
+        (m[1][0] * m[2][1] - m[1][1] * m[2][0]) / invDet,
+        (m[0][1] * m[2][0] - m[0][0] * m[2][1]) / invDet,
+        (m[0][0] * m[1][1] - m[0][1] * m[1][0]) / invDet,
+      ],
+    ];
+    for (let y = 0; y < camH; y++) {
+      for (let x = 0; x < camW; x++) {
+        const w = inv[2][0] * x + inv[2][1] * y + inv[2][2];
+        const u = (inv[0][0] * x + inv[0][1] * y + inv[0][2]) / w;
+        const v = (inv[1][0] * x + inv[1][1] * y + inv[1][2]) / w;
+        const shade = 1 - 0.28 * ((x / camW + y / camH) / 2); // 100% -> 72% shadow gradient
+        const outIdx = (y * camW + x) * 4;
+        if (u >= 0 && u <= 1 && v >= 0 && v <= 1) {
+          const sx = Math.min(
+            baseSheet.width - 1,
+            Math.round(u * (baseSheet.width - 1)),
+          );
+          const sy = Math.min(
+            baseSheet.height - 1,
+            Math.round(v * (baseSheet.height - 1)),
+          );
+          const sIdx = (sy * baseSheet.width + sx) * 4;
+          camData[outIdx] = Math.round(baseSheet.data[sIdx] * shade);
+          camData[outIdx + 1] = Math.round(baseSheet.data[sIdx + 1] * shade);
+          camData[outIdx + 2] = Math.round(baseSheet.data[sIdx + 2] * shade);
+          camData[outIdx + 3] = 255;
+        } else {
+          camData[outIdx] =
+            camData[outIdx + 1] =
+            camData[outIdx + 2] =
+              Math.round(238 * shade);
+          camData[outIdx + 3] = 255;
+        }
+      }
+    }
+    verifySingleCapture({ width: camW, height: camH, data: camData });
+
+    // 7. Uncut 2-up landscape A4 sheet (both students 02074 and 00005 side-by-side)
+    const twoUpPage = await sharp({
+      create: {
+        width: 1800,
+        height: 1273,
+        channels: 4,
+        background: { r: 255, g: 255, b: 255, alpha: 1 },
+      },
+    })
+      .composite([
+        { input: image, left: 0, top: 0 },
+        { input: rightSheet, left: 900, top: 0 },
+      ])
+      .png()
+      .toBuffer();
+    const twoUpScene = await sharp({
+      create: {
+        width: 2100,
+        height: 1500,
+        channels: 4,
+        background: { r: 242, g: 242, b: 242, alpha: 1 },
+      },
+    })
+      .composite([{ input: twoUpPage, left: 150, top: 113 }])
+      .png()
+      .toBuffer();
+    const twoUpRaster = await toRaster(twoUpScene);
+    const twoUpFid = detectLiveFiducials(twoUpRaster, false);
+    expect(twoUpFid.count).toBe(4);
+    expect(twoUpFid.quad).not.toBeNull();
+    const twoUpFlat = warpRasterFromFiducials(
+      twoUpRaster,
+      twoUpFid.quad!,
+      297,
+      210,
+      false,
+    );
+    const twoUpQr = orientAndReadFlattenedQr(twoUpFlat, false);
+    expect(twoUpQr.token).toBe(template.set_token);
+    expect(twoUpQr.twoUp).toBe(true);
+    expect(assessPaperQuality(twoUpQr.raster, template, false)).toBeNull();
   });
 });

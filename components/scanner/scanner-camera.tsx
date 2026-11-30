@@ -17,11 +17,11 @@ import { createDocumentDetector } from "@/lib/omr/document-edge-detector";
 import {
   defaultQuad,
   validQuad,
-  inferQuadSinglePaper,
   QuadTracker,
+  type Point,
   type Quad,
 } from "@/lib/omr/camera-geometry";
-import { detectBrowserSetQr } from "@/lib/omr/scan-qr";
+import { detectBrowserSetQr, orientAndReadCanvasQr } from "@/lib/omr/scan-qr";
 import { isPortraitA4Template } from "@/lib/omr/school-grid";
 import { warpCanvas } from "@/lib/omr/perspective-canvas";
 import { compressScanBlob, retainCaptureBlob } from "@/lib/omr/compress-image";
@@ -40,6 +40,10 @@ import {
   assessPaperQuality,
   advanceCaptureStability,
   alignCanvasMarkers,
+  fiducialTargetZones,
+  detectLiveFiducials,
+  extrapolateSheetQuadFromFiducials,
+  warpCanvasFromFiducials,
 } from "@/lib/omr/capture-quality";
 import { Notice, Badge, PageHeading, Modal } from "@/components/ui/primitives";
 import type { LockedScanTemplate, ScanReceipt } from "@/types/scan";
@@ -106,13 +110,19 @@ export function Scanner({ examId }: { examId?: string }) {
     [single, setSingle] = useState(true),
     [auto, setAuto] = useState(true);
   const [captureHint, setCaptureHint] = useState(
-      "ให้เห็นกระดาษครบแล้วถือให้นิ่ง",
+      "วางจุดดำทั้ง 4 มุมให้อยู่ในกรอบมุมจอ",
     ),
     [progress, setProgress] = useState(0),
     [fromCamera, setFromCamera] = useState(false);
   const [status, setStatus] = useState<"searching" | "unstable" | "ready">(
     "searching",
   );
+  const [liveLocks, setLiveLocks] = useState<
+    [boolean, boolean, boolean, boolean]
+  >([false, false, false, false]);
+  const [liveCorners, setLiveCorners] = useState<
+    [Point | null, Point | null, Point | null, Point | null]
+  >([null, null, null, null]);
   const [dimensions, setDimensions] = useState({ width: 640, height: 900 }),
     [plane, setPlane] = useState({ width: 280, height: 394 });
   const [receipt, setReceipt] = useState<ScanReceipt[]>([]),
@@ -151,12 +161,13 @@ export function Scanner({ examId }: { examId?: string }) {
   );
   const manualCorners = useRef(false);
   const manualPaper = useRef(false);
-  const aspectVotes = useRef(0);
+  const uploadedFiducials = useRef<Quad | null>(null);
   const quadTracker = useRef(new QuadTracker());
   const submitController = useRef<AbortController | null>(null);
-  const displayQuad = useRef<Quad>(defaultQuad);
   const qrFrame = useRef<HTMLCanvasElement | null>(null);
-  const qrSample = useRef<HTMLCanvasElement | null>(null);
+  const fiducialFrame = useRef<HTMLCanvasElement | null>(null);
+  const templateCache = useRef(new Map<string, LockedScanTemplate>());
+  const audioRef = useRef<AudioContext | null>(null);
   const singleRef = useRef(single);
   const scanRequest = useRef<{
     id: string;
@@ -268,7 +279,38 @@ export function Scanner({ examId }: { examId?: string }) {
     detector.current = null;
     loadingDetector.current = null;
     if (qrFrame.current) qrFrame.current.width = qrFrame.current.height = 0;
-    if (qrSample.current) qrSample.current.width = qrSample.current.height = 0;
+    if (fiducialFrame.current)
+      fiducialFrame.current.width = fiducialFrame.current.height = 0;
+  }
+  function playCaptureFeedback() {
+    try {
+      navigator.vibrate?.(35);
+    } catch {
+      /* Optional haptic confirmation. */
+    }
+    try {
+      const AudioCtor =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (!AudioCtor) return;
+      const ctx = (audioRef.current ??= new AudioCtor());
+      if (ctx.state === "suspended") void ctx.resume().catch(() => undefined);
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(880, now);
+      osc.frequency.setValueAtTime(1320, now + 0.045);
+      gain.gain.setValueAtTime(0.06, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.115);
+    } catch {
+      /* Optional audio chime. */
+    }
   }
   useEffect(() => {
     if (!live) quadRef.current = quad;
@@ -336,9 +378,10 @@ export function Scanner({ examId }: { examId?: string }) {
       submitController.current?.abort();
       queueController.current?.abort();
       queue.current = [];
-      if (qrFrame.current) qrFrame.current.width = qrFrame.current.height = 0;
-      if (qrSample.current)
-        qrSample.current.width = qrSample.current.height = 0;
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      templateCache.current.clear();
+      void audioRef.current?.close().catch(() => undefined);
+      audioRef.current = null;
     };
   }, [notify]);
   useEffect(() => {
@@ -382,6 +425,40 @@ export function Scanner({ examId }: { examId?: string }) {
     loadingDetector.current = pending;
     return pending;
   }
+  async function lookupTemplate(
+    token: string,
+    currentEpoch: number,
+  ): Promise<LockedScanTemplate> {
+    const cached = templateCache.current.get(token);
+    if (cached) {
+      if (examId && cached.exam_id !== examId)
+        throw new Error("QR ไม่ตรงกับชุดสอบที่เปิด กรุณาเปลี่ยนกระดาษ");
+      if (mounted.current && currentEpoch === epoch.current) {
+        setTemplate(cached);
+        templateRef.current = cached;
+        setError("");
+      }
+      return cached;
+    }
+    if (mode !== "connected")
+      throw new Error("การตรวจจริงต้องเข้าสู่พื้นที่ที่เชื่อมต่อฐานข้อมูลก่อน");
+    const response = await request(
+        `/api/scan-records?token=${encodeURIComponent(token)}`,
+      ),
+      body = await response.json();
+    if (!response.ok)
+      throw new Error(body.error?.messageTh ?? "อ่านทะเบียน QR ไม่สำเร็จ");
+    const locked = body.data as LockedScanTemplate;
+    if (examId && locked.exam_id !== examId)
+      throw new Error("QR ไม่ตรงกับชุดสอบที่เปิด กรุณาเปลี่ยนกระดาษ");
+    templateCache.current.set(token, locked);
+    if (mounted.current && currentEpoch === epoch.current) {
+      setTemplate(locked);
+      templateRef.current = locked;
+      setError("");
+    }
+    return locked;
+  }
   async function resolveQr(
     canvas: HTMLCanvasElement,
     force = false,
@@ -408,29 +485,15 @@ export function Scanner({ examId }: { examId?: string }) {
         return;
       }
       if (templateRef.current?.set_token === token) return;
-      if (mode !== "connected")
-        throw new Error(
-          "การตรวจจริงต้องเข้าสู่พื้นที่ที่เชื่อมต่อฐานข้อมูลก่อน",
-        );
-      const response = await request(
-          `/api/scan-records?token=${encodeURIComponent(token)}`,
-        ),
-        body = await response.json();
-      if (!response.ok)
-        throw new Error(body.error?.messageTh ?? "อ่านทะเบียน QR ไม่สำเร็จ");
-      if (examId && body.data.exam_id !== examId)
-        throw new Error("QR ไม่ตรงกับชุดสอบที่เปิด กรุณาเปลี่ยนกระดาษ");
+      const locked = await lookupTemplate(token, current);
       if (
         current !== epoch.current ||
         reading.current !== ticket ||
         !mounted.current
       )
         return;
-      setTemplate(body.data);
-      templateRef.current = body.data;
-      setError("");
-      if (body.data.layout_json.paperMode === "full") {
-        const portrait = isPortraitA4Template(body.data.layout_json);
+      if (locked.layout_json.paperMode === "full") {
+        const portrait = isPortraitA4Template(locked.layout_json);
         setSingle(portrait);
         singleRef.current = portrait;
         stable.current = 0;
@@ -461,6 +524,8 @@ export function Scanner({ examId }: { examId?: string }) {
     stop();
     epoch.current++;
     quadTracker.current.reset();
+    setLiveLocks([false, false, false, false]);
+    setLiveCorners([null, null, null, null]);
     setTemplate(locked ?? null);
     templateRef.current = locked ?? null;
     setCrop(automaticCrop ?? null);
@@ -475,17 +540,62 @@ export function Scanner({ examId }: { examId?: string }) {
     setQuad(defaultQuad);
     quadRef.current = defaultQuad;
     manualCorners.current = false;
+    uploadedFiducials.current = null;
     // QR is read immediately, before any corner-confirmation step.
     if (automaticCrop && locked) return;
-    await resolveQr(canvas, true);
+
+    // Check 4-corner fiducials on uploaded photos/screenshots (including full-bleed crops).
+    let detectedOuter: Quad | null = null;
+    try {
+      const probe = (fiducialFrame.current ??=
+        document.createElement("canvas"));
+      const pScale = Math.min(1, 1440 / Math.max(canvas.width, canvas.height));
+      probe.width = Math.max(1, Math.round(canvas.width * pScale));
+      probe.height = Math.max(1, Math.round(canvas.height * pScale));
+      const pctx = probe.getContext("2d", { willReadFrequently: true });
+      if (pctx) {
+        pctx.drawImage(canvas, 0, 0, probe.width, probe.height);
+        const raw = pctx.getImageData(0, 0, probe.width, probe.height);
+        const raster = {
+          width: probe.width,
+          height: probe.height,
+          data: raw.data,
+        };
+        let fid = detectLiveFiducials(raster, singleRef.current);
+        let singleDetected = singleRef.current;
+        if (!fid.quad && !manualPaper.current) {
+          const alt = detectLiveFiducials(raster, !singleRef.current);
+          if (alt.quad) {
+            fid = alt;
+            singleDetected = !singleRef.current;
+            setSingle(singleDetected);
+            singleRef.current = singleDetected;
+          }
+        }
+        if (fid.quad) {
+          uploadedFiducials.current = fid.quad;
+          const sw = singleDetected ? 148.5 : 297;
+          detectedOuter = extrapolateSheetQuadFromFiducials(fid.quad, sw, 210);
+          if (detectedOuter) {
+            setQuad(detectedOuter);
+            quadRef.current = detectedOuter;
+          }
+        }
+      }
+    } catch {
+      /* Fall back to standard QR + edge detector. */
+    }
+
+    await resolveQr(canvas, true, detectedOuter);
     const current = epoch.current;
     // Loading the optional edge detector never disables manual controls.
     void ensureDetector()
       .then(async (d) => {
         if (!mounted.current || current !== epoch.current) return;
+        setEngineName(d.engine);
+        if (uploadedFiducials.current) return;
         const found = await d.detect(canvas);
         if (!mounted.current || current !== epoch.current) return;
-        setEngineName(d.engine);
         // An optional engine can finish after the teacher starts adjusting.
         // Never replace a manual correction with a late automatic result.
         if (found.quad && !manualCorners.current) {
@@ -495,6 +605,180 @@ export function Scanner({ examId }: { examId?: string }) {
         }
       })
       .catch(() => undefined);
+  }
+  async function instantFiducialCapture(
+    v: HTMLVideoElement,
+    markerQuad: Quad,
+    cameraEpoch: number,
+  ) {
+    if (
+      fired.current ||
+      !mounted.current ||
+      cameraEpoch !== epoch.current ||
+      Date.now() < nextQualityCheck.current
+    )
+      return;
+    if (
+      continuousRef.current &&
+      (paperRearm.current.blocked ||
+        queue.current.length >= SCAN_QUEUE_LIMIT ||
+        queue.current.some((j) => j.state === "failed"))
+    )
+      return;
+    fired.current = true;
+    const fullCanvas = document.createElement("canvas");
+    let processed: HTMLCanvasElement | null = null;
+    let committed = false;
+    try {
+      fullCanvas.width = v.videoWidth;
+      fullCanvas.height = v.videoHeight;
+      const fctx = fullCanvas.getContext("2d");
+      if (!fctx) throw new Error("อ่านภาพจากกล้องไม่ได้");
+      fctx.drawImage(v, 0, 0);
+
+      // Step 1: Flatten immediately from the 4 corner fiducials (before QR!).
+      let singleMode = singleRef.current;
+      const initW = singleMode
+        ? templateRef.current &&
+          isPortraitA4Template(templateRef.current.layout_json)
+          ? 210
+          : 148.5
+        : 297;
+      const initH = singleMode && initW === 210 ? 297 : 210;
+      processed = warpCanvasFromFiducials(
+        fullCanvas,
+        markerQuad,
+        initW,
+        initH,
+        singleMode,
+      );
+
+      // Step 2: Read QR on the clean flattened sheet (auto-rotates 180° if upside down).
+      const qrRead = orientAndReadCanvasQr(processed, singleMode);
+      if (!qrRead.token) {
+        nextQualityCheck.current = Date.now() + 140;
+        setStatus("unstable");
+        setCaptureHint("ล็อกครบ 4 มุม ✓ · ขยับเลี่ยงแสงสะท้อนที่ QR มุมขวาบน");
+        return;
+      }
+
+      setQrBusy(true);
+      let locked: LockedScanTemplate;
+      try {
+        locked = await lookupTemplate(qrRead.token, cameraEpoch);
+      } finally {
+        if (mounted.current) setQrBusy(false);
+      }
+      if (!mounted.current || cameraEpoch !== epoch.current) return;
+
+      if (locked.layout_json.paperMode === "full") {
+        const portrait = isPortraitA4Template(locked.layout_json);
+        singleMode = portrait;
+        if (singleRef.current !== portrait) {
+          setSingle(portrait);
+          singleRef.current = portrait;
+        }
+      } else if (qrRead.twoUp && !manualPaper.current && singleMode) {
+        singleMode = false;
+        setSingle(false);
+        singleRef.current = false;
+      }
+
+      const targetW = singleMode
+        ? isPortraitA4Template(locked.layout_json)
+          ? 210
+          : 148.5
+        : 297;
+      const targetH = singleMode && targetW === 210 ? 297 : 210;
+      if (targetW !== initW || targetH !== initH) {
+        processed.width = processed.height = 0;
+        processed = warpCanvasFromFiducials(
+          fullCanvas,
+          markerQuad,
+          targetW,
+          targetH,
+          singleMode,
+        );
+        orientAndReadCanvasQr(processed, singleMode);
+      }
+
+      // Step 3: Verify sharpness and optical quality on this exact flattened frame.
+      const pctx = processed.getContext("2d");
+      if (!pctx) throw new Error("อ่านภาพหลังปรับมุมไม่ได้");
+      const quality = assessPaperQuality(
+        pctx.getImageData(0, 0, processed.width, processed.height),
+        locked,
+        singleMode,
+      );
+      if (quality) {
+        nextQualityCheck.current = Date.now() + 140;
+        setStatus("unstable");
+        setCaptureHint(
+          quality.includes("ยังไม่ชัด")
+            ? "ล็อกครบ 4 มุม ✓ · กำลังจับโฟกัสให้คมชัด…"
+            : quality,
+        );
+        return;
+      }
+
+      // Step 4: Instant lock! Ensure engine state is recorded, feedback, and enqueue.
+      if (!detector.current) await ensureDetector().catch(() => undefined);
+      if (!mounted.current || cameraEpoch !== epoch.current) return;
+      if (detector.current) setEngineName(detector.current.engine);
+      setCapturing(true);
+      playCaptureFeedback();
+      setStatus("ready");
+      setFromCamera(true);
+
+      if (continuousRef.current) {
+        const processedBlob = await compressScanBlob(processed, 1800);
+        const original = await retainCaptureBlob(fullCanvas);
+        if (
+          !mounted.current ||
+          cameraEpoch !== epoch.current ||
+          !isCurrentWorkspace()
+        )
+          return;
+        queue.current.push({
+          id: crypto.randomUUID(),
+          processed: processedBlob,
+          original,
+          template: locked,
+          paper: singleMode ? "single" : "a4",
+          state: "waiting",
+        });
+        paperRearm.current.captured();
+        quadTracker.current.reset();
+        setLiveLocks([false, false, false, false]);
+        setLiveCorners([null, null, null, null]);
+        stable.current = 0;
+        setProgress(0);
+        setCaptureHint("รับภาพแล้ว ✓ · ยกใบเดิมออกก่อนวางใบถัดไป");
+        paintQueue();
+        void drainQueue();
+      } else {
+        committed = true;
+        await accept(fullCanvas, processed, locked);
+      }
+    } catch (e) {
+      if (!mounted.current || cameraEpoch !== epoch.current) return;
+      nextQualityCheck.current = Date.now() + 450;
+      setStatus("unstable");
+      const msg =
+        e instanceof Error
+          ? e.message
+          : "ภาพยังไม่ชัด ขยับกล้องเล็กน้อยหรือใช้ปุ่มถ่ายได้";
+      setCaptureHint(msg);
+      if (msg.includes("ชุดสอบที่เปิด") || msg.includes("ฐานข้อมูล"))
+        setError(msg);
+    } finally {
+      if (!committed) {
+        fullCanvas.width = fullCanvas.height = 0;
+        if (processed) processed.width = processed.height = 0;
+      }
+      fired.current = false;
+      if (mounted.current) setCapturing(false);
+    }
   }
   async function capture(automatic = false) {
     const v = video.current;
@@ -687,9 +971,11 @@ export function Scanner({ examId }: { examId?: string }) {
     nextQualityCheck.current = 0;
     setProgress(0);
     setStatus("searching");
+    setLiveLocks([false, false, false, false]);
+    setLiveCorners([null, null, null, null]);
+    setCaptureHint("วางจุดดำทั้ง 4 มุมให้อยู่ในกรอบมุมจอ");
     paperRearm.current.reset();
     quadTracker.current.reset();
-    aspectVotes.current = 0;
     setFromCamera(true);
     setDuplicate(false);
     setReason("");
@@ -743,25 +1029,7 @@ export function Scanner({ examId }: { examId?: string }) {
       void ensureDetector().catch(() => undefined);
       stable.current = 0;
       let nextQr = 0;
-      const triggerLiveQr = (
-        v: HTMLVideoElement,
-        now: number,
-        candidate?: Quad | null,
-      ) => {
-        if (
-          now < nextQr ||
-          Boolean(templateRef.current) ||
-          reading.current !== null
-        )
-          return;
-        nextQr = now + 420;
-        const qr = (qrSample.current ??= document.createElement("canvas"));
-        const scale = Math.min(1, 1600 / Math.max(v.videoWidth, v.videoHeight));
-        qr.width = Math.round(v.videoWidth * scale);
-        qr.height = Math.round(v.videoHeight * scale);
-        qr.getContext("2d")?.drawImage(v, 0, 0, qr.width, qr.height);
-        void resolveQr(qr, false, candidate);
-      };
+      const cornerNames = ["บนซ้าย", "บนขวา", "ล่างขวา", "ล่างซ้าย"] as const;
       cancelLoop.current = startCameraLoop(
         video.current!,
         async (frame, now) => {
@@ -773,56 +1041,56 @@ export function Scanner({ examId }: { examId?: string }) {
               ? old
               : { width: v.videoWidth, height: v.videoHeight },
           );
-          if (!detector.current) {
-            triggerLiveQr(v, now, null);
-            setCaptureHint("กำลังเตรียมจับขอบ ใช้ปุ่มถ่ายภาพได้");
-            return;
-          }
+          if (detector.current) setEngineName(detector.current.engine);
           try {
-            const found = await detector.current.detect(frame);
+            const sample = (fiducialFrame.current ??=
+              document.createElement("canvas"));
+            const fScale = Math.min(
+              1,
+              1440 / Math.max(v.videoWidth, v.videoHeight),
+            );
+            const fw = Math.max(1, Math.round(v.videoWidth * fScale));
+            const fh = Math.max(1, Math.round(v.videoHeight * fScale));
+            if (sample.width !== fw || sample.height !== fh) {
+              sample.width = fw;
+              sample.height = fh;
+            }
+            const sctx = sample.getContext("2d", { willReadFrequently: true });
+            if (!sctx) return;
+            sctx.drawImage(v, 0, 0, fw, fh);
+            const fiducials = detectLiveFiducials(
+              {
+                width: fw,
+                height: fh,
+                data: sctx.getImageData(0, 0, fw, fh).data,
+              },
+              singleRef.current,
+            );
             if (
               !mounted.current ||
               cameraEpoch !== epoch.current ||
               fired.current
             )
               return;
-            setEngineName(detector.current.engine);
-            if (!found.quad) {
+
+            // Paper removal re-arming: requires markers absent across 3 frames.
+            if (fiducials.count === 0) {
               paperRearm.current.observe(false);
             } else if (
               continuousRef.current &&
               !paperRearm.current.observe(true)
             ) {
-              quadTracker.current.reset();
-              setCaptureHint("ยกใบเดิมออกจากกรอบก่อนวางใบถัดไป");
+              setLiveLocks([false, false, false, false]);
+              setLiveCorners([null, null, null, null]);
+              setStatus("ready");
+              setCaptureHint("รับภาพแล้ว ✓ · ยกใบเดิมออกก่อนวางใบถัดไป");
               setProgress(0);
               return;
             }
-            const portrait = Boolean(
-              templateRef.current &&
-              isPortraitA4Template(templateRef.current.layout_json),
-            );
-            const currentFits =
-              validQuad(quadRef.current) &&
-              !captureGeometry(
-                quadRef.current,
-                v.videoWidth,
-                v.videoHeight,
-                singleRef.current,
-                portrait,
-              );
-            const tracked = quadTracker.current.observe(
-              paperRearm.current.blocked ? null : found.quad,
-              currentFits,
-            );
-            triggerLiveQr(v, now, tracked.quad ?? found.quad);
-            if (!tracked.quad) {
-              stable.current = 0;
-              setStatus("searching");
-              setProgress(0);
-              setCaptureHint("ให้เห็นขอบกระดาษครบทั้ง 4 มุม");
-              return;
-            }
+
+            setLiveLocks(fiducials.locked);
+            setLiveCorners(fiducials.corners);
+
             if (
               continuousRef.current &&
               (queue.current.length >= SCAN_QUEUE_LIMIT ||
@@ -833,68 +1101,84 @@ export function Scanner({ examId }: { examId?: string }) {
                   ? "พักรับภาพ · จัดการรายการส่งไม่สำเร็จ"
                   : "คิวเต็ม · รอส่งภาพก่อน",
               );
-              stable.current = 0;
+              setStatus("unstable");
               setProgress(0);
               return;
             }
-            quadRef.current = tracked.quad;
-            displayQuad.current = tracked.display;
-            setQuad(tracked.display);
+
+            // Primary ZipGrade-style Instant Lock: 4 fiducials -> flatten -> QR -> capture!
+            if (fiducials.quad) {
+              if (!autoRef.current) {
+                setStatus("ready");
+                setCaptureHint("ล็อกจุดดำครบ 4 มุม ✓ · กดปุ่มถ่ายภาพได้");
+                return;
+              }
+              await instantFiducialCapture(v, fiducials.quad, cameraEpoch);
+              return;
+            }
+
+            // Odd last-page 2-up A4 fallback (left half printed, right half blank).
             if (
-              !manualPaper.current &&
-              (!templateRef.current ||
-                templateRef.current.layout_json.paperMode !== "full")
+              !singleRef.current &&
+              fiducials.locked[0] &&
+              fiducials.locked[3] &&
+              detector.current
             ) {
-              const inferred = inferQuadSinglePaper(
-                tracked.quad,
-                v.videoWidth,
-                v.videoHeight,
-              );
-              if (inferred !== null && inferred !== singleRef.current) {
-                aspectVotes.current++;
-                if (aspectVotes.current >= 2) {
-                  aspectVotes.current = 0;
-                  setSingle(inferred);
-                  singleRef.current = inferred;
-                  stable.current = 0;
+              const found = await detector.current.detect(frame);
+              if (
+                !mounted.current ||
+                cameraEpoch !== epoch.current ||
+                fired.current
+              )
+                return;
+              const tracked = quadTracker.current.observe(found.quad, false);
+              if (tracked.quad) {
+                quadRef.current = tracked.quad;
+                if (
+                  now >= nextQr &&
+                  !templateRef.current &&
+                  reading.current === null
+                ) {
+                  nextQr = now + 420;
+                  void resolveQr(sample, false, tracked.quad);
                 }
-              } else {
-                aspectVotes.current = 0;
+                const geometry = captureGeometry(
+                  tracked.quad,
+                  v.videoWidth,
+                  v.videoHeight,
+                  false,
+                  false,
+                );
+                stable.current = advanceCaptureStability(
+                  stable.current,
+                  tracked.movement,
+                  !geometry &&
+                    Boolean(templateRef.current) &&
+                    Date.now() >= nextQualityCheck.current,
+                );
+                if (
+                  stable.current >= 3 &&
+                  autoRef.current &&
+                  templateRef.current
+                ) {
+                  void capture(true);
+                  return;
+                }
               }
             }
-            const geometry = captureGeometry(
-              tracked.quad,
-              v.videoWidth,
-              v.videoHeight,
-              singleRef.current,
-              portrait,
-            );
-            if (tracked.held) {
-              stable.current = Math.max(0, stable.current - 1);
+
+            setProgress(0);
+            if (fiducials.count === 0) {
+              setStatus("searching");
+              setCaptureHint("วางจุดดำทั้ง 4 มุมให้อยู่ในกรอบมุมจอ");
             } else {
-              stable.current = advanceCaptureStability(
-                stable.current,
-                tracked.movement,
-                !geometry &&
-                  Boolean(templateRef.current) &&
-                  Date.now() >= nextQualityCheck.current,
-              );
-            }
-            setProgress(stable.current);
-            const ready = stable.current >= 5 && !tracked.held;
-            if (geometry) setCaptureHint(geometry);
-            else if (stable.current > 0)
+              setStatus("unstable");
+              const missing = fiducials.locked
+                .flatMap((ok, idx) => (ok ? [] : [cornerNames[idx]]))
+                .join(" · ");
               setCaptureHint(
-                autoRef.current
-                  ? "ถือให้นิ่ง กำลังเตรียมถ่าย…"
-                  : "กรอบนิ่ง · พร้อมถ่าย",
+                `เจอจุดดำ ${fiducials.count}/4 มุม · จัดมุม${missing}ให้เข้ากรอบ`,
               );
-            else if (Date.now() >= nextQualityCheck.current)
-              setCaptureHint("ถือกล้องให้นิ่ง");
-            // Green means the full-resolution quality gates passed, not merely steady corners.
-            setStatus("unstable");
-            if (ready && autoRef.current && templateRef.current) {
-              void capture(true);
             }
           } catch {
             setStatus("searching");
@@ -957,10 +1241,28 @@ export function Scanner({ examId }: { examId?: string }) {
       await new Promise<void>((resolve) =>
         requestAnimationFrame(() => resolve()),
       );
-      const canvas = detector.current
-        ? await detector.current.warp(source, quad, single)
-        : warpCanvas(source, quad, single);
-      alignCanvasMarkers(canvas, template, single);
+      let canvas: HTMLCanvasElement;
+      if (!manualCorners.current && uploadedFiducials.current) {
+        const sheetW = single
+          ? isPortraitA4Template(template.layout_json)
+            ? 210
+            : 148.5
+          : 297;
+        const sheetH = single && sheetW === 210 ? 297 : 210;
+        canvas = warpCanvasFromFiducials(
+          source,
+          uploadedFiducials.current,
+          sheetW,
+          sheetH,
+          single,
+        );
+      } else {
+        canvas = detector.current
+          ? await detector.current.warp(source, quad, single)
+          : warpCanvas(source, quad, single);
+        alignCanvasMarkers(canvas, template, single);
+      }
+      orientAndReadCanvasQr(canvas, single);
       if (!mounted.current || current !== epoch.current) return;
       if (detector.current) setEngineName(detector.current.engine);
       setCrop(canvas);
@@ -1088,6 +1390,11 @@ export function Scanner({ examId }: { examId?: string }) {
     .join(" ");
   const sourceUrl = useCanvasUrl(source),
     cropUrl = useCanvasUrl(crop);
+  const liveViewfinder = fiducialTargetZones(
+    dimensions.width,
+    dimensions.height,
+    single,
+  );
   const phase = scannerPhase({
     busy,
     live,
@@ -1140,9 +1447,10 @@ export function Scanner({ examId }: { examId?: string }) {
             onChange={(e) => {
               const value = e.target.value === "single";
               manualPaper.current = true;
-              aspectVotes.current = 0;
               setSingle(value);
               singleRef.current = value;
+              setLiveLocks([false, false, false, false]);
+              setLiveCorners([null, null, null, null]);
               stable.current = 0;
               setProgress(0);
               setStatus("searching");
@@ -1183,7 +1491,7 @@ export function Scanner({ examId }: { examId?: string }) {
                   ? template
                     ? "ปรับมุมกระดาษ"
                     : "อ่าน QR จากภาพ"
-                  : "QR → รหัสนักเรียน → คำตอบ"}
+                  : "เล็งจุดดำ 4 มุม → อ่าน QR → ตรวจคำตอบ"}
           </span>
           {busy && source && <ProcessingTime />}
           <button
@@ -1222,7 +1530,120 @@ export function Scanner({ examId }: { examId?: string }) {
                 <p>เปิดกล้องหรือเลือกภาพกระดาษคำตอบ</p>
               </div>
             )}
-            {!crop && (live || source) && (
+            {!crop && live && !source && (
+              <svg
+                className="camera-overlay"
+                viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
+                aria-label="กรอบมุมกระดาษ"
+              >
+                <path
+                  d={`M0 0H${dimensions.width}V${dimensions.height}H0Z M${liveViewfinder.guide.x * dimensions.width} ${liveViewfinder.guide.y * dimensions.height}h${liveViewfinder.guide.width * dimensions.width}v${liveViewfinder.guide.height * dimensions.height}h-${liveViewfinder.guide.width * dimensions.width}Z`}
+                  fill="var(--camera-shade)"
+                  fillRule="evenodd"
+                />
+                <rect
+                  x={liveViewfinder.guide.x * dimensions.width}
+                  y={liveViewfinder.guide.y * dimensions.height}
+                  width={liveViewfinder.guide.width * dimensions.width}
+                  height={liveViewfinder.guide.height * dimensions.height}
+                  rx={8}
+                  fill="none"
+                  stroke="rgba(202, 222, 252, 0.35)"
+                  strokeWidth={2}
+                  strokeDasharray="8 6"
+                />
+                <rect
+                  x={liveViewfinder.qrGuide.x * dimensions.width}
+                  y={liveViewfinder.qrGuide.y * dimensions.height}
+                  width={liveViewfinder.qrGuide.width * dimensions.width}
+                  height={liveViewfinder.qrGuide.height * dimensions.height}
+                  rx={6}
+                  fill="rgba(16, 29, 45, 0.25)"
+                  stroke="var(--camera-region)"
+                  strokeWidth={1.8}
+                  strokeDasharray="5 4"
+                />
+                <text
+                  x={
+                    (liveViewfinder.qrGuide.x +
+                      liveViewfinder.qrGuide.width / 2) *
+                    dimensions.width
+                  }
+                  y={
+                    (liveViewfinder.qrGuide.y +
+                      liveViewfinder.qrGuide.height / 2) *
+                    dimensions.height
+                  }
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fill="rgba(222, 252, 249, 0.85)"
+                  fontSize={Math.max(12, Math.round(dimensions.width * 0.022))}
+                  fontWeight={700}
+                >
+                  QR
+                </text>
+                {liveViewfinder.displayBoxes.map((box, i) => {
+                  const locked = liveLocks[i];
+                  const bx = box.x * dimensions.width;
+                  const by = box.y * dimensions.height;
+                  const bw = box.width * dimensions.width;
+                  const bh = box.height * dimensions.height;
+                  const arm = Math.min(bw, bh) * 0.36;
+                  const isRight = i === 1 || i === 2;
+                  const isBottom = i === 2 || i === 3;
+                  const cx = isRight ? bx + bw : bx;
+                  const cy = isBottom ? by + bh : by;
+                  const dx = isRight ? -arm : arm;
+                  const dy = isBottom ? -arm : arm;
+                  const pt = liveCorners[i];
+                  return (
+                    <g key={i} data-corner-locked={locked}>
+                      <rect
+                        x={bx}
+                        y={by}
+                        width={bw}
+                        height={bh}
+                        rx={8}
+                        fill={
+                          locked
+                            ? "rgba(53, 213, 155, 0.2)"
+                            : "rgba(255, 255, 255, 0.05)"
+                        }
+                        stroke={
+                          locked
+                            ? "var(--camera-ready)"
+                            : "rgba(202, 222, 252, 0.55)"
+                        }
+                        strokeWidth={locked ? 2.5 : 1.5}
+                      />
+                      <path
+                        d={`M${cx} ${cy + dy}V${cy}H${cx + dx}`}
+                        fill="none"
+                        stroke={
+                          locked
+                            ? "var(--camera-ready)"
+                            : "var(--camera-adjust)"
+                        }
+                        strokeWidth={5}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      {pt && (
+                        <circle
+                          cx={pt.x * dimensions.width}
+                          cy={pt.y * dimensions.height}
+                          r={Math.max(5, Math.round(dimensions.width * 0.008))}
+                          fill="var(--camera-ready)"
+                          stroke="#ffffff"
+                          strokeWidth={2}
+                        />
+                      )}
+                    </g>
+                  );
+                })}
+              </svg>
+            )}
+            {!crop && source && (
               <svg
                 className="camera-overlay"
                 viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
@@ -1319,18 +1740,8 @@ export function Scanner({ examId }: { examId?: string }) {
           </div>
           {live && (
             <div className={`camera-status camera-${status}`} role="status">
-              {capturing
-                ? "กำลังถ่ายภาพ…"
-                : template
-                  ? captureHint
-                  : "หันกล้องให้เห็น QR ชัด"}
-              {auto && template && progress > 0 && (
-                <progress
-                  aria-label="ความนิ่งก่อนถ่ายอัตโนมัติ"
-                  value={progress}
-                  max={5}
-                />
-              )}
+              <span aria-hidden="true" />
+              {capturing ? "กำลังจับภาพ…" : captureHint}
             </div>
           )}
         </div>

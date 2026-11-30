@@ -1778,6 +1778,7 @@ svg {
   bottom: 23px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: calc(100% - 20px);
   padding: 8px 13px;
   border-radius: 6px;
   background: #142333;
@@ -1787,6 +1788,8 @@ svg {
   align-items: center;
   gap: 7px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .camera-status > span {
   width: 7px;
