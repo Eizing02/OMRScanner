@@ -54,6 +54,12 @@ export function resizeAnswerKey(
     points: exam.answerKey[i]?.points ?? 1,
   }));
 }
+export type ExamReviewCounts = {
+  confirmed: number;
+  pending: number;
+  missing: number;
+  unidentified: number;
+};
 export type Exam = ExamInput & {
   id: string;
   version: number;
@@ -61,6 +67,7 @@ export type Exam = ExamInput & {
   scanned: number;
   students: number;
   reviewCount: number;
+  reviewProgress?: ExamReviewCounts;
   archived: boolean;
   deleting?: boolean;
   updatedAt: string;

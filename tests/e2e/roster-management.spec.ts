@@ -4,7 +4,118 @@ import * as XLSX from "xlsx";
 import { readFile } from "node:fs/promises";
 import { rosterBrowserFixture } from "./roster-fixtures";
 import { owner, teacherA } from "../score-integration-fixture";
+import { seedReviewProgressClass } from "../student-roster-fixture";
+import type { ReviewPage } from "@/types/roster";
 test.use({ actionTimeout: 15000 });
+
+test("opens the missing student at 26/27 and opens a pending paper beyond the loaded review page", async ({
+  page,
+}) => {
+  const f = await rosterBrowserFixture(page, teacherA, false, true);
+  try {
+    const exam = await seedReviewProgressClass(f);
+    const rosterLink = page.getByRole("link", {
+      name: "ดูรายชื่อ ลำดับเลขคณิต สแกนแล้ว 26 จาก 27 คน",
+    });
+    const panel = page.getByRole("region", { name: "รายชื่อและสถานะการตรวจ" });
+    const list = panel.getByRole("list", { name: "รายชื่อนักเรียน" });
+    const rosterUrl = `/exams/${exam.examId}?view=roster`;
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/dashboard");
+    await expect(page.getByText("ไม่มีใบที่รอตรวจ")).toBeVisible();
+    await rosterLink.click();
+    await expect(page).toHaveURL(rosterUrl);
+    await expect(panel.getByText("ยืนยันแล้ว 26 จาก 27 คน")).toBeVisible();
+    await expect(panel.getByText("รอตรวจหรือยืนยัน 0 คน")).toBeVisible();
+    await expect(list.getByRole("listitem")).toHaveCount(1);
+    await expect(list.getByText("รหัส 00124")).toBeInViewport();
+    await expect(
+      list.getByText("ยังไม่พบผลสแกน", { exact: true }),
+    ).toBeVisible();
+
+    for (const [name, width, height] of [
+      ["phone", 390, 844],
+      ["ipad", 768, 1024],
+      ["ipad-landscape", 1024, 768],
+      ["desktop", 1440, 1000],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth + 1,
+        ),
+      ).toBe(true);
+      expect(
+        (
+          await new AxeBuilder({ page })
+            .include("#review-progress")
+            .withTags(["wcag2a", "wcag2aa", "wcag21aa"])
+            .analyze()
+        ).violations,
+      ).toEqual([]);
+      await page.screenshot({
+        path: `.impeccable/review/exam-review-progress-${name}.png`,
+        fullPage: true,
+      });
+    }
+    await panel
+      .getByRole("button", { name: "ตรวจแล้ว 26", exact: true })
+      .click();
+    await expect(list.getByRole("listitem")).toHaveCount(26);
+    await panel
+      .getByRole("searchbox", { name: "ค้นหานักเรียนในชุดสอบ" })
+      .fill("00123");
+    await expect(list.getByRole("listitem")).toHaveCount(1);
+    await expect(list.getByText("รหัส 00123")).toBeVisible();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/exams");
+    await expect(rosterLink).toBeInViewport();
+    await rosterLink.click();
+    await expect(page).toHaveURL(rosterUrl);
+    await expect(list.getByText("รหัส 00124")).toBeInViewport();
+
+    const pending = await f.exam(1, exam.examId, 1, {
+      title: exam.config.title,
+    });
+    // Simulate a target outside the current queue page. The detail is still available.
+    await page.route(
+      (url) =>
+        url.pathname === "/api/scan-records" &&
+        url.searchParams.get("view") === "queue" &&
+        url.searchParams.get("examId") === exam.examId,
+      async (route) => {
+        const query = Object.fromEntries(
+          new URL(route.request().url()).searchParams,
+        );
+        const data = await f.rpc<ReviewPage>(
+          teacherA,
+          "get_workspace_read_model",
+          { ...query, school_id: f.schoolA },
+        );
+        data.items = data.items.filter((item) => item.id !== pending.scanId);
+        await route.fulfill({ json: { data, error: null } });
+      },
+    );
+    await page.reload();
+    await expect(
+      list.getByText("รอตรวจหรือยืนยัน", { exact: true }),
+    ).toBeVisible();
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await list.getByRole("link", { name: /เปิดใบตรวจ/ }).click();
+    await expect(page).toHaveURL(
+      `/exams/${exam.examId}/review?item=${pending.scanId}`,
+    );
+    await expect(
+      page.getByRole("combobox", { name: "เลือกกระดาษคำตอบ" }),
+    ).toHaveValue(pending.scanId);
+    await expect(page.locator(".answer-review-scroll tbody tr")).toHaveCount(
+      20,
+    );
+  } finally {
+    await f.db.close();
+  }
+});
 
 test("owner can trash and restore a school with explicit name confirmation and scheduler readiness", async ({
   page,

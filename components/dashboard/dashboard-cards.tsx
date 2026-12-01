@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useWorkspace } from "@/components/layout/workspace-provider";
 import { Badge, EmptyState, PageHeading } from "@/components/ui/primitives";
+import { ExamRosterLink } from "@/components/exams/exam-roster-link";
 export const stageLabels = [
   "สร้างชุดสอบ",
   "ออกแบบ",
@@ -115,10 +116,12 @@ export function Dashboard() {
               </div>
               <div className="exam-work-detail">
                 <div>
-                  <strong>
-                    {focus.scanned} / {focus.students}
-                  </strong>
-                  <span>สแกนแล้ว</span>
+                  <ExamRosterLink exam={focus} />
+                  <span>
+                    สแกนแล้ว
+                    {Boolean(focus.reviewProgress?.missing) &&
+                      ` · ยังไม่พบผล ${focus.reviewProgress?.missing} คน`}
+                  </span>
                   <div className="progress-track">
                     <span
                       style={{
@@ -128,7 +131,7 @@ export function Dashboard() {
                   </div>
                 </div>
                 <div>
-                  <strong>{reviewCount} ใบ</strong>
+                  <strong>{focus.reviewCount} ใบ</strong>
                   <span>รอตรวจ</span>
                 </div>
               </div>
@@ -142,7 +145,7 @@ export function Dashboard() {
                 <Link
                   href={
                     focus.stage >= 3
-                      ? "/review"
+                      ? `/exams/${focus.id}/review`
                       : `/exams/${focus.id}/omr-generate`
                   }
                   className="btn btn-primary"
@@ -188,10 +191,9 @@ export function Dashboard() {
               ))}
             </div>
           ) : (
-            <EmptyState
-              title="ตรวจครบแล้ว"
-              description="ไม่มีรายการค้าง"
-            />
+            <div className="empty-state">
+              <h3>ไม่มีใบที่รอตรวจ</h3>
+            </div>
           )}
           <Link href="/review" className="btn btn-secondary full-width">
             เปิดหน้าตรวจผล

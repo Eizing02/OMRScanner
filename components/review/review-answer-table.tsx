@@ -345,7 +345,8 @@ export function ReviewCenter({
     }
   }
   const chosenId =
-    activeId && (drafts[activeId] || issues[activeId])
+    activeId &&
+    (activeId === initialItemId || drafts[activeId] || issues[activeId])
       ? activeId
       : remote.loading && !activeId
         ? undefined
@@ -357,12 +358,15 @@ export function ReviewCenter({
   const detail = useReviewDetail(
     chosenId,
     filter === "needs_review" ? nextId : undefined,
+    examId,
   );
   const detailError = detail?.error;
   const item =
     mode === "connected"
       ? detail?.data?.review
-      : reviews.find((r) => r.id === chosenId);
+      : reviews.find(
+          (r) => r.id === chosenId && (!examId || r.examId === examId),
+        );
   const exam =
     mode === "connected"
       ? detail?.data?.version

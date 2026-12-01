@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ExamReviewCounts } from "./exam";
 import { studentSchema, type Student } from "./student";
 
 export type RosterFilters = {
@@ -96,6 +97,25 @@ export type ReviewPage = {
   page: number;
   limit: number;
 };
+export type ExamReviewPerson = {
+  studentId: string;
+  studentCode: string;
+  name: string;
+  number: number | null;
+  status: "missing" | "needs_review" | "verified";
+  scanId: string | null;
+  hasRejected: boolean;
+};
+export type ExamReviewProgress = {
+  counts: ExamReviewCounts;
+  examVersion: number;
+  rosterSource: "frozen" | "legacy" | "current";
+  unidentifiedScanId: string | null;
+  items: ExamReviewPerson[];
+  total: number;
+  page: number;
+  limit: number;
+};
 export type RecentReview = Pick<
   ReviewSummary,
   "id" | "examId" | "studentCode" | "name" | "classroom" | "reason"
@@ -109,6 +129,7 @@ export type WorkspaceSummary = {
     scanned: number;
     students: number;
     reviewCount: number;
+    reviewProgress?: ExamReviewCounts;
   }[];
   recentReviews: RecentReview[];
 };

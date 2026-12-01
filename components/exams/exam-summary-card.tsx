@@ -3,7 +3,14 @@ import Link from "next/link";
 import { useWorkspace } from "@/components/layout/workspace-provider";
 import { PageHeading, EmptyState, Badge } from "@/components/ui/primitives";
 import { ExamRoute } from "@/components/dashboard/dashboard-cards";
-export function ExamSummary({ id }: { id: string }) {
+import { ExamReviewProgress } from "./exam-review-progress";
+export function ExamSummary({
+  id,
+  showRoster,
+}: {
+  id: string;
+  showRoster: boolean;
+}) {
   const { exams } = useWorkspace();
   const exam = exams.find((e) => e.id === id);
   if (!exam)
@@ -23,22 +30,55 @@ export function ExamSummary({ id }: { id: string }) {
         title={exam.title}
         description={`${exam.subject} · ${exam.classroom} · ${exam.examType}`}
         actions={
-          <Link className="btn btn-primary" href={`/exams/${id}/omr-generate`}>
-            ออกแบบกระดาษคำตอบ
-          </Link>
+          showRoster ? (
+            !exam.archived &&
+            !exam.deleting && (
+              <Link className="btn btn-secondary" href={`/exams/${id}/scan`}>
+                สแกนชุดนี้
+              </Link>
+            )
+          ) : (
+            <Link
+              className="btn btn-primary"
+              href={`/exams/${id}/omr-generate`}
+            >
+              ออกแบบกระดาษคำตอบ
+            </Link>
+          )
         }
       />
-      <section className="panel form-panel">
-        <Badge tone="blue">เวอร์ชัน {exam.version}</Badge>
-        <ExamRoute stage={exam.stage} />
-        <div className="detail-links">
-          <Link href={`/exams/${id}/answer-key`}>ดูเฉลยและคะแนน</Link>
-          <Link href={`/exams/${id}/print`}>ดูตัวอย่างก่อนพิมพ์</Link>
-          <Link href="/scan">เริ่มสแกน</Link>
-          <Link href="/review">ตรวจสอบผล</Link>
-          <Link href="/export">ส่งออกคะแนน</Link>
-        </div>
-      </section>
+      <nav
+        className="library-tabs exam-detail-navigation"
+        aria-label="มุมมองชุดสอบ"
+      >
+        <Link
+          href={`/exams/${id}`}
+          aria-current={showRoster ? undefined : "page"}
+        >
+          รายละเอียดชุดสอบ
+        </Link>
+        <Link
+          href={`/exams/${id}?view=roster`}
+          aria-current={showRoster ? "page" : undefined}
+        >
+          รายชื่อและสถานะ
+        </Link>
+      </nav>
+      {showRoster ? (
+        <ExamReviewProgress key={id} exam={exam} />
+      ) : (
+        <section className="panel form-panel">
+          <Badge tone="blue">เวอร์ชัน {exam.version}</Badge>
+          <ExamRoute stage={exam.stage} />
+          <div className="detail-links">
+            <Link href={`/exams/${id}/answer-key`}>ดูเฉลยและคะแนน</Link>
+            <Link href={`/exams/${id}/print`}>ดูตัวอย่างก่อนพิมพ์</Link>
+            <Link href={`/exams/${id}/scan`}>เริ่มสแกนชุดนี้</Link>
+            <Link href={`/exams/${id}/review`}>ตรวจสอบผล</Link>
+            <Link href={`/exams/${id}/results`}>ส่งออกคะแนน</Link>
+          </div>
+        </section>
+      )}
     </>
   );
 }

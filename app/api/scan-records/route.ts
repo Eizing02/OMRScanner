@@ -50,6 +50,7 @@ export async function GET(request: Request) {
             "detail",
             "results",
             "exam_roster",
+            "exam_progress",
           ]),
           examId: z.uuid().optional(),
           id: z.uuid().optional(),
@@ -66,8 +67,12 @@ export async function GET(request: Request) {
         !parsed.success ||
         (parsed.data.view === "detail" && !parsed.data.id) ||
         (parsed.success &&
-          ["results", "exam_roster"].includes(parsed.data.view) &&
-          !parsed.data.examId)
+          ["results", "exam_roster", "exam_progress"].includes(
+            parsed.data.view,
+          ) &&
+          !parsed.data.examId) ||
+        (parsed.data.view === "exam_progress" &&
+          (parsed.data.limit > 100 || parsed.data.status === "voided"))
       )
         throw new ApiError(
           "INVALID_READ",

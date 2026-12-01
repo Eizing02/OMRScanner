@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { demoExams, demoReviews, demoStudents } from "@/lib/demo";
+import { demoExamReviewProgress } from "@/lib/grading/exam-review-progress";
 import {
   defaultLayout,
   layoutSchema,
@@ -623,8 +624,35 @@ function WorkspaceData({ children }: { children: ReactNode }) {
     <Context.Provider
       value={{
         exams: exams.map((exam) => {
-          if (mode !== "connected") return exam;
           const counts = summary?.exams?.find((e) => e.id === exam.id);
+          const reviewProgress =
+            mode === "demo"
+              ? demoExamReviewProgress(exam, students, reviews).counts
+              : counts?.reviewProgress;
+          if (reviewProgress) {
+            const scanned = reviewProgress.confirmed + reviewProgress.pending;
+            const students = scanned + reviewProgress.missing;
+            const reviewCount =
+              counts?.reviewCount ??
+              reviewProgress.pending + reviewProgress.unidentified;
+            const complete =
+              students > 0 &&
+              reviewProgress.confirmed === students &&
+              reviewCount === 0;
+            return {
+              ...exam,
+              scanned,
+              students,
+              reviewCount,
+              reviewProgress,
+              stage: complete
+                ? 5
+                : scanned || reviewCount
+                  ? 4
+                  : Math.min(exam.stage, 3),
+            };
+          }
+          if (mode !== "connected") return exam;
           if (counts)
             return {
               ...exam,

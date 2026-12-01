@@ -22,6 +22,7 @@ import {
   Notice,
 } from "@/components/ui/primitives";
 import { stageLabels } from "@/components/dashboard/dashboard-cards";
+import { ExamRosterLink } from "./exam-roster-link";
 type DeletePreview = {
   id: string;
   title: string;
@@ -338,7 +339,7 @@ export function ExamLibrary() {
                 <th>ชั้น / ห้อง</th>
                 <th>กระดาษคำตอบ</th>
                 <th>สถานะงาน</th>
-                <th>สแกนแล้ว</th>
+                <th className="exam-review-column">สแกนแล้ว</th>
                 <th>
                   <span className="sr-only">การดำเนินการ</span>
                 </th>
@@ -372,6 +373,9 @@ export function ExamLibrary() {
                           {exam.subject} · {exam.examType} ·{" "}
                           {exam.questionCount} ข้อ
                         </small>
+                        <div className="exam-review-shortcut">
+                          <ExamRosterLink exam={exam} />
+                        </div>
                       </div>
                     </div>
                   </td>
@@ -393,10 +397,19 @@ export function ExamLibrary() {
                       {stageLabels[exam.stage]}
                     </Badge>
                   </td>
-                  <td>
-                    <span className="tabular">
-                      {exam.scanned} / {exam.students}
-                    </span>
+                  <td className="exam-review-column">
+                    <ExamRosterLink exam={exam} />
+                    {exam.reviewProgress &&
+                      exam.reviewProgress.missing +
+                        exam.reviewProgress.pending >
+                        0 && (
+                        <small>
+                          ยังไม่ได้ตรวจ{" "}
+                          {exam.reviewProgress.missing +
+                            exam.reviewProgress.pending}{" "}
+                          คน
+                        </small>
+                      )}
                   </td>
                   <td>
                     <div className="row-actions">

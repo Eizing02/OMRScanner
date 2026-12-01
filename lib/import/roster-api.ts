@@ -26,6 +26,8 @@ const errors: Record<string, [string, number]> = {
     409,
   ],
   STUDENT_NOT_FOUND: ["ไม่พบรายชื่อนักเรียน กรุณาโหลดใหม่", 404],
+  EXAM_NOT_FOUND: ["ไม่พบชุดสอบนี้ในพื้นที่ทำงาน", 404],
+  SCAN_NOT_FOUND: ["ไม่พบใบตรวจที่เลือก", 404],
   STUDENT_IDENTITY_LOCKED: ["ไม่สามารถเปลี่ยนรหัสประจำตัวของนักเรียนเดิม", 409],
   SELECT_DIRECTORY_CLASS: [
     "เลือกห้องจากทะเบียนโรงเรียนอีกครั้งก่อนคืนรายชื่อนี้",

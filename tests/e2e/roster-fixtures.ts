@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { rosterFixture, signedPairingFixture } from "../student-roster-fixture";
+import { examReviewFixture, rosterFixture } from "../student-roster-fixture";
 import { owner, teacherA } from "../score-integration-fixture";
 import { rosterCommandSchema, rosterRpcInput } from "@/types/roster";
 import { scoreRow } from "@/lib/grading/recalculate";
@@ -15,19 +15,8 @@ export async function rosterBrowserFixture(
   reviewDrafts = false,
 ) {
   const f = reviewDrafts
-    ? await signedPairingFixture()
+    ? await examReviewFixture()
     : await rosterFixture(true, true);
-  if (reviewDrafts) {
-    await f.db.exec(
-      `alter table storage.objects add column metadata jsonb not null default '{"size":150000}'`,
-    );
-    for (const file of [
-      "202611180025_word_score_export.sql",
-      "202611300026_review_drafts.sql",
-      "202611300027_scan_evidence_retention.sql",
-    ])
-      await f.db.exec(await readFile(`supabase/migrations/${file}`, "utf8"));
-  }
   const evidence = reviewDrafts
     ? (await captureFixture()).image.toString("base64")
     : "";
