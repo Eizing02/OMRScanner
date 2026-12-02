@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { choices, type Exam } from "@/types/exam";
 import type { PrintStudent } from "@/types/print";
+import {
+  formatExamClassroom,
+  matchesExamClassroom,
+} from "@/lib/import/normalize-classroom";
 import fontMetrics from "./print-font-metrics.json";
 import {
   gridPaper,
@@ -674,9 +678,9 @@ export function printStudentErrors(
       errors.push(
         `ชื่อ ${student.full_name} ยาวเกินพื้นที่หัวกระดาษ กรุณาตรวจรายชื่อ`,
       );
-    if (student.classroom_name !== layout.classroom)
+    if (!matchesExamClassroom(student.classroom_name, layout.classroom))
       errors.push(
-        `นักเรียน ${student.student_code} ไม่อยู่ในชั้น ${layout.classroom}`,
+        `นักเรียน ${student.student_code} ไม่อยู่ในชั้น ${formatExamClassroom(layout.classroom)}`,
       );
   }
   return errors;

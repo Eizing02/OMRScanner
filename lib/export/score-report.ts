@@ -1,4 +1,5 @@
 import type { ScoreExportRow, ScoreReportDetails } from "@/types/export";
+import { formatExamClassroom } from "@/lib/import/normalize-classroom";
 
 export const scoreSummaryColumns = [
   { title: "เลขที่", width: 7, numeric: true },
@@ -21,5 +22,5 @@ export function scoreSummaryCells(row: ScoreExportRow) {
 }
 
 export function scoreReportContext(report: ScoreReportDetails) {
-  return `วิชา${report.subject} · ${report.classroom} · ภาคเรียนที่ ${report.term} / ${report.year}`;
+  return `วิชา${report.subject} · ${formatExamClassroom(report.classroom)} · ภาคเรียนที่ ${report.term} / ${report.year}`;
 }

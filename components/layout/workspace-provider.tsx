@@ -10,6 +10,7 @@ import {
 } from "react";
 import { demoExams, demoReviews, demoStudents } from "@/lib/demo";
 import { demoExamReviewProgress } from "@/lib/grading/exam-review-progress";
+import { matchesExamClassroom } from "@/lib/import/normalize-classroom";
 import {
   defaultLayout,
   layoutSchema,
@@ -449,7 +450,11 @@ function WorkspaceData({ children }: { children: ReactNode }) {
       version: 1,
       stage: 0,
       scanned: 0,
-      students: students.length,
+      students: students.filter(
+        (s) =>
+          s.active !== false &&
+          matchesExamClassroom(s.classroom_name, input.classroom),
+      ).length,
       reviewCount: 0,
       archived: false,
       updatedAt: new Date().toISOString(),

@@ -3,6 +3,7 @@ import Link from "next/link";
 import { useWorkspace } from "@/components/layout/workspace-provider";
 import { PageHeading, EmptyState, Badge } from "@/components/ui/primitives";
 import { ExamRoute } from "@/components/dashboard/dashboard-cards";
+import { formatExamClassroom } from "@/lib/import/normalize-classroom";
 import { ExamReviewProgress } from "./exam-review-progress";
 export function ExamSummary({
   id,
@@ -28,7 +29,7 @@ export function ExamSummary({
     <>
       <PageHeading
         title={exam.title}
-        description={`${exam.subject} · ${exam.classroom} · ${exam.examType}`}
+        description={`${exam.subject} · ${formatExamClassroom(exam.classroom)} · ${exam.examType}`}
         actions={
           showRoster ? (
             !exam.archived &&

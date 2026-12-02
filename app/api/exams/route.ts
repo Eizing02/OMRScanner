@@ -8,6 +8,7 @@ import {
 import { examSchema } from "@/types/exam";
 import { z } from "zod";
 import { rosterRpc } from "@/lib/import/roster-api";
+import { matchesExamClassroom } from "@/lib/import/normalize-classroom";
 function lifecycleError(message: string) {
   const errors: Record<string, [string, number]> = {
     FORBIDDEN: ["ไม่มีสิทธิ์จัดการชุดสอบในพื้นที่นี้", 403],
@@ -79,8 +80,11 @@ export async function GET(request: Request) {
               : 1,
           scanned: 0,
           students:
-            roster.data?.filter(
-              (s) => s.classroom_name === version?.config_json.classroom,
+            roster.data?.filter((s) =>
+              matchesExamClassroom(
+                s.classroom_name,
+                version?.config_json.classroom ?? "",
+              ),
             ).length ?? 0,
           reviewCount: 0,
           archived: e.archived,

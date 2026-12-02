@@ -15,6 +15,7 @@ import {
 import { useWorkspace } from "@/components/layout/workspace-provider";
 import { Badge, EmptyState, PageHeading } from "@/components/ui/primitives";
 import { ExamRosterLink } from "@/components/exams/exam-roster-link";
+import { formatExamClassroom } from "@/lib/import/normalize-classroom";
 export const stageLabels = [
   "สร้างชุดสอบ",
   "ออกแบบ",
@@ -101,7 +102,7 @@ export function Dashboard() {
                 </span>
                 <div>
                   <Badge tone="blue">
-                    {focus.subject} · {focus.classroom}
+                    {focus.subject} · {formatExamClassroom(focus.classroom)}
                   </Badge>
                   <h3>{focus.title}</h3>
                   <p>
@@ -218,7 +219,7 @@ export function Dashboard() {
               <div>
                 <Link href={`/exams/${exam.id}`}>{exam.title}</Link>
                 <p>
-                  {exam.subject} · {exam.classroom}
+                  {exam.subject} · {formatExamClassroom(exam.classroom)}
                 </p>
               </div>
               <Badge

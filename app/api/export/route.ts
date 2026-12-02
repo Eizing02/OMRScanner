@@ -8,6 +8,7 @@ import {
 } from "@/lib/supabase/api";
 import { scanDatabaseError } from "@/lib/omr/scan-errors";
 import { scoreAnswerDetails, scoreRow } from "@/lib/grading/recalculate";
+import { compareClassrooms } from "@/lib/import/normalize-classroom";
 import type { ReviewItem } from "@/types/result";
 import type { Exam } from "@/types/exam";
 import { scoreExportFormats } from "@/types/export";
@@ -48,7 +49,12 @@ export async function POST(request: Request) {
           s.status === "verified" &&
           (!parsed.data.scanIds || parsed.data.scanIds.includes(s.id)),
       )
-      .sort((a, b) => a.studentCode.localeCompare(b.studentCode));
+      .sort(
+        (a, b) =>
+          compareClassrooms(a.classroom, b.classroom) ||
+          (a.number ?? Infinity) - (b.number ?? Infinity) ||
+          a.studentCode.localeCompare(b.studentCode),
+      );
     if (
       !items.length ||
       (parsed.data.scanIds &&

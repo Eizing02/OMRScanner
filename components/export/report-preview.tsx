@@ -11,6 +11,12 @@ import {
   validateLayout,
 } from "@/lib/omr/generate-template";
 import { buildPrintPdf } from "@/lib/export/export-pdf";
+import {
+  compareClassrooms,
+  formatExamClassroom,
+  isGradeLevelClassroom,
+  matchesExamClassroom,
+} from "@/lib/import/normalize-classroom";
 import { studentFullName } from "@/types/student";
 import type { Student } from "@/types/student";
 import type { PrintStudent } from "@/types/print";
@@ -98,9 +104,15 @@ export function PrintPreview({ examId }: { examId: string }) {
     .filter(
       (s) =>
         mode === "connected" ||
-        (s.active !== false && s.classroom_name === exam.classroom),
+        (s.active !== false &&
+          matchesExamClassroom(s.classroom_name, exam.classroom)),
     )
-    .sort((a, b) => a.student_code.localeCompare(b.student_code))
+    .sort(
+      (a, b) =>
+        compareClassrooms(a.classroom_name, b.classroom_name) ||
+        (a.number ?? Infinity) - (b.number ?? Infinity) ||
+        a.student_code.localeCompare(b.student_code),
+    )
     .map((s) => ({
       id: s.id,
       student_code: s.student_code,
@@ -226,7 +238,9 @@ export function PrintPreview({ examId }: { examId: string }) {
               disabled={busy}
               onChange={(e) => setPersonalized(e.target.value === "roster")}
             >
-              <option value="roster">รายบุคคล · {exam.classroom}</option>
+              <option value="roster">
+                รายบุคคล · {formatExamClassroom(exam.classroom)}
+              </option>
               <option value="blank">ใบสำรองเปล่า</option>
             </select>
           </label>
@@ -234,7 +248,7 @@ export function PrintPreview({ examId }: { examId: string }) {
             <>
               {!roster.length ? (
                 <Notice>
-                  ยังไม่มีรายชื่อชั้น {exam.classroom}{" "}
+                  ยังไม่มีรายชื่อชั้น {formatExamClassroom(exam.classroom)}{" "}
                   <Link href="/students/import" className="text-link">
                     นำเข้ารายชื่อ
                   </Link>
@@ -250,6 +264,9 @@ export function PrintPreview({ examId }: { examId: string }) {
                     >
                       {selected.map((s) => (
                         <option key={s.id} value={s.id}>
+                          {isGradeLevelClassroom(exam.classroom)
+                            ? `${s.classroom_name} · `
+                            : ""}
                           {s.student_code} · {s.full_name}
                         </option>
                       ))}
@@ -285,6 +302,9 @@ export function PrintPreview({ examId }: { examId: string }) {
                             }
                           />
                           <span>
+                            {isGradeLevelClassroom(exam.classroom)
+                              ? `${s.classroom_name} · `
+                              : ""}
                             {s.student_code} · {s.full_name}
                           </span>
                         </label>

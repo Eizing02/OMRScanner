@@ -7,6 +7,11 @@ import { useWorkspace } from "@/components/layout/workspace-provider";
 import { useReviewPage } from "@/components/review/use-review-data";
 import { Badge, Notice } from "@/components/ui/primitives";
 import { demoExamReviewProgress } from "@/lib/grading/exam-review-progress";
+import {
+  compareClassrooms,
+  formatExamClassroom,
+  isGradeLevelClassroom,
+} from "@/lib/import/normalize-classroom";
 import type { Exam } from "@/types/exam";
 import type { ExamReviewProgress as ProgressPage } from "@/types/roster";
 
@@ -42,12 +47,13 @@ export function ExamReviewProgress({ exam }: { exam: Exam }) {
       (person) =>
         (filter === "all" ||
           (person.status === "verified") === (filter === "verified")) &&
-        `${person.studentCode} ${person.name}`
+        `${person.studentCode} ${person.name} ${person.classroom ?? ""}`
           .toLowerCase()
           .includes(query.toLowerCase()),
     )
     .sort(
       (a, b) =>
+        compareClassrooms(a.classroom ?? "", b.classroom ?? "") ||
         (a.number ?? Infinity) - (b.number ?? Infinity) ||
         a.studentCode.localeCompare(b.studentCode),
     );
@@ -85,7 +91,9 @@ export function ExamReviewProgress({ exam }: { exam: Exam }) {
         {data && (
           <p className="muted">
             {data.rosterSource === "current"
-              ? "รายชื่อห้องเรียนปัจจุบัน"
+              ? isGradeLevelClassroom(exam.classroom)
+                ? `รายชื่อระดับชั้นปัจจุบัน · ${formatExamClassroom(exam.classroom)}`
+                : "รายชื่อห้องเรียนปัจจุบัน"
               : data.rosterSource === "legacy"
                 ? `รายชื่อจากข้อมูลชุดสอบเดิม · เวอร์ชัน ${data.examVersion}`
                 : `ทะเบียนชุดสอบ · เวอร์ชัน ${data.examVersion}`}
@@ -184,6 +192,10 @@ export function ExamReviewProgress({ exam }: { exam: Exam }) {
                   <strong>{person.name}</strong>
                   <span className="muted tabular">
                     รหัส {person.studentCode}
+                    {person.classroom &&
+                      (isGradeLevelClassroom(exam.classroom) ||
+                        person.classroom !== exam.classroom) &&
+                      ` · ${person.classroom}`}
                   </span>
                 </div>
                 <div className="exam-review-state">

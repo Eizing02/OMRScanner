@@ -22,6 +22,7 @@ import {
   Notice,
 } from "@/components/ui/primitives";
 import { stageLabels } from "@/components/dashboard/dashboard-cards";
+import { formatExamClassroom } from "@/lib/import/normalize-classroom";
 import { ExamRosterLink } from "./exam-roster-link";
 type DeletePreview = {
   id: string;
@@ -62,7 +63,10 @@ export function ExamLibrary() {
     .filter(
       (e) =>
         e.archived === archived &&
-        (!query || `${e.title} ${e.subject} ${e.classroom}`.includes(query)) &&
+        (!query ||
+          `${e.title} ${e.subject} ${e.classroom} ${formatExamClassroom(e.classroom)}`.includes(
+            query,
+          )) &&
         (!subject || e.subject === subject) &&
         (!status || e.stage === Number(status)),
     )
@@ -379,7 +383,7 @@ export function ExamLibrary() {
                       </div>
                     </div>
                   </td>
-                  <td>{exam.classroom}</td>
+                  <td>{formatExamClassroom(exam.classroom)}</td>
                   <td>
                     <span className="tabular">v.{exam.version}</span>
                   </td>

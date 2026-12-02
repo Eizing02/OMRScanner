@@ -4,6 +4,10 @@ import { useRouter } from "next/navigation";
 import { ArrowLeft, ArrowRight, Check, LoaderCircle, Plus } from "lucide-react";
 import Link from "next/link";
 import { choices, examSchema, thaiChoices, type Choice } from "@/types/exam";
+import {
+  buildExamClassroomOptions,
+  formatExamClassroom,
+} from "@/lib/import/normalize-classroom";
 import { useWorkspace } from "@/components/layout/workspace-provider";
 import { Notice, PageHeading } from "@/components/ui/primitives";
 import { defaultWorkspaceSettings } from "@/types/school";
@@ -44,9 +48,8 @@ export function ExamForm() {
     loading,
   } = useWorkspace();
   const settings = branding.settings ?? defaultWorkspaceSettings;
-  const classrooms = rosterSummary.classrooms
-    .map((c) => c.name)
-    .sort((a, b) => a.localeCompare(b, "th", { numeric: true }));
+  const classroomOptions = buildExamClassroomOptions(rosterSummary.classrooms);
+  const classrooms = classroomOptions.map((c) => c.value);
   const subjects = [
     ...new Set([...settings.subjects, ...exams.map((exam) => exam.subject)]),
   ]
@@ -65,10 +68,11 @@ export function ExamForm() {
   ]
     .filter((value) => value >= 2500 && value <= 2700)
     .sort((a, b) => b - a);
-  const selectedClassroom = classrooms.includes(classroom) ? classroom : "";
-  const selectedClassSize =
-    rosterSummary.classrooms.find((c) => c.name === selectedClassroom)?.count ??
-    0;
+  const selectedClassroomOption = classroomOptions.find(
+    (c) => c.value === classroom,
+  );
+  const selectedClassroom = selectedClassroomOption?.value ?? "";
+  const selectedClassSize = selectedClassroomOption?.count ?? 0;
   const count = Number(countText);
   const validCount =
     countText.trim() !== "" &&
@@ -302,16 +306,18 @@ export function ExamForm() {
                         <option value="" disabled>
                           {loading ? "กำลังโหลดรายชื่อ…" : "เลือกชั้น / ห้อง"}
                         </option>
-                        {classrooms.map((value) => (
-                          <option key={value} value={value}>
-                            {value}
+                        {classroomOptions.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
                           </option>
                         ))}
                       </select>
                       {fieldMessage("classroom")}
                       <small id="exam-classroom-help">
-                        {selectedClassroom
-                          ? `มีนักเรียน ${selectedClassSize} คนในรายชื่อ`
+                        {selectedClassroomOption
+                          ? selectedClassroomOption.isGradeWide
+                            ? `มีนักเรียน ${selectedClassSize} คน (${selectedClassroomOption.roomCount} ห้อง) ในรายชื่อ`
+                            : `มีนักเรียน ${selectedClassSize} คนในรายชื่อ`
                           : "เลือกจากรายชื่อนักเรียน"}
                       </small>
                     </label>
@@ -472,7 +478,7 @@ export function ExamForm() {
                   <div>
                     <h2>เฉลยและคะแนนรายข้อ</h2>
                     <p>
-                      {title} · {selectedClassroom}
+                      {title} · {formatExamClassroom(selectedClassroom)}
                     </p>
                   </div>
                   <strong>

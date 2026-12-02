@@ -45,6 +45,7 @@ export async function examReviewFixture() {
     "202611300026_review_drafts.sql",
     "202611300027_scan_evidence_retention.sql",
     "202612010028_exam_review_progress.sql",
+    "202612020029_grade_level_exams.sql",
   ])
     await f.db.exec(await readFile(`supabase/migrations/${file}`, "utf8"));
   return f;

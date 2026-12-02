@@ -5,6 +5,7 @@ import { Link2, RefreshCw } from "lucide-react";
 import { Badge, Notice, Modal } from "@/components/ui/primitives";
 import { useMathQuest } from "./use-mathquest";
 import { attendanceDestinationLabel } from "./attendance-destination";
+import { formatExamClassroom } from "@/lib/import/normalize-classroom";
 
 const previewErrors: Record<string, string> = {
   SCORE_IDENTITY_REVIEW: "ตรวจรหัสนักเรียนเทียบกับข้อมูลตอนสอบก่อนส่ง",
@@ -152,7 +153,7 @@ export function ExamPublication({
                     </strong>
                   )}
                   {preview.metadata.subject} · {preview.metadata.exam_type} ·{" "}
-                  {preview.metadata.classroom} · ภาคเรียน{" "}
+                  {formatExamClassroom(preview.metadata.classroom)} · ภาคเรียน{" "}
                   {preview.metadata.term}/{preview.metadata.academic_year}
                 </p>
               )}

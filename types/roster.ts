@@ -100,6 +100,7 @@ export type ReviewPage = {
 export type ExamReviewPerson = {
   studentId: string;
   studentCode: string;
+  classroom?: string;
   name: string;
   number: number | null;
   status: "missing" | "needs_review" | "verified";

@@ -16,6 +16,7 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { useWorkspace } from "@/components/layout/workspace-provider";
+import { formatExamClassroom } from "@/lib/import/normalize-classroom";
 import {
   defaultLayout,
   layoutForExam,
@@ -539,7 +540,11 @@ function DesignerEditor({ examId }: { examId: string }) {
                 <p>พิมพ์ชื่อ ชั้น และรหัสจากรายชื่อ</p>
                 <label>
                   ชั้น / ห้อง
-                  <input value={layout.classroom} maxLength={20} readOnly />
+                  <input
+                    value={formatExamClassroom(layout.classroom)}
+                    maxLength={20}
+                    readOnly
+                  />
                 </label>
               </>
             ) : (

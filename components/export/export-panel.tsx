@@ -10,6 +10,10 @@ import {
 import { useWorkspace } from "@/components/layout/workspace-provider";
 import { scoreAnswerDetails, scoreRow } from "@/lib/grading/recalculate";
 import {
+  compareClassrooms,
+  formatExamClassroom,
+} from "@/lib/import/normalize-classroom";
+import {
   scoreExportFormats,
   type ScoreAnswerDetail,
   type ScoreExportFormat,
@@ -67,7 +71,12 @@ export function Results({ initialExamId }: { initialExamId?: string } = {}) {
         (!onlyVerified || r.status === "verified") &&
         getExamVersion(r.examId, r.examVersion),
     )
-    .sort((a, b) => a.studentCode.localeCompare(b.studentCode));
+    .sort(
+      (a, b) =>
+        compareClassrooms(a.classroom, b.classroom) ||
+        (a.number ?? Infinity) - (b.number ?? Infinity) ||
+        a.studentCode.localeCompare(b.studentCode),
+    );
   const items = mode === "connected" ? (remote.data?.items ?? []) : demoItems;
   const rows: ScoreExportRow[] =
     mode === "connected"
@@ -222,7 +231,7 @@ export function Results({ initialExamId }: { initialExamId?: string } = {}) {
           >
             {exams.map((e) => (
               <option key={e.id} value={e.id}>
-                {e.title} · {e.classroom}
+                {e.title} · {formatExamClassroom(e.classroom)}
               </option>
             ))}
           </select>
@@ -345,7 +354,9 @@ export function Results({ initialExamId }: { initialExamId?: string } = {}) {
         returnFocusRef={exportTrigger}
         title="ส่งออกคะแนน"
         description={
-          selected ? `${selected.title} · ${selected.classroom}` : undefined
+          selected
+            ? `${selected.title} · ${formatExamClassroom(selected.classroom)}`
+            : undefined
         }
       >
         <form

@@ -1,3 +1,4 @@
+import { matchesExamClassroom } from "@/lib/import/normalize-classroom";
 import type { Exam, ExamReviewCounts } from "@/types/exam";
 import type { ReviewItem } from "@/types/result";
 import type { ExamReviewPerson } from "@/types/roster";
@@ -30,7 +31,8 @@ export function demoExamReviewProgress(
   const items = students
     .filter(
       (student) =>
-        student.active !== false && student.classroom_name === exam.classroom,
+        student.active !== false &&
+        matchesExamClassroom(student.classroom_name, exam.classroom),
     )
     .map((student): ExamReviewPerson => {
       const review = byCode.get(student.student_code);
@@ -42,6 +44,7 @@ export function demoExamReviewProgress(
       return {
         studentId: student.id,
         studentCode: student.student_code,
+        classroom: student.classroom_name,
         name: studentFullName(student),
         number: student.number ?? null,
         status: verified ? "verified" : review ? "needs_review" : "missing",

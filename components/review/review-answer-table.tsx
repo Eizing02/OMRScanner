@@ -24,6 +24,7 @@ import {
   ChevronDown,
 } from "lucide-react";
 import { useWorkspace } from "@/components/layout/workspace-provider";
+import { matchesExamClassroom } from "@/lib/import/normalize-classroom";
 import {
   Badge,
   EmptyState,
@@ -496,7 +497,10 @@ export function ReviewCenter({
         ? []
         : students
             .filter(
-              (s) => s.active !== false && s.classroom_name === exam?.classroom,
+              (s) =>
+                s.active !== false &&
+                Boolean(exam) &&
+                matchesExamClassroom(s.classroom_name, exam!.classroom),
             )
             .map((s) => ({
               student_code: s.student_code,

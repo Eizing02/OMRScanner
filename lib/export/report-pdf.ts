@@ -9,6 +9,7 @@ import type {
   ScoreReportDetails,
 } from "@/types/export";
 import { choiceToThai } from "@/lib/grading/recalculate";
+import { formatExamClassroom } from "@/lib/import/normalize-classroom";
 import { scoreReportContext } from "./score-report";
 
 const PAGE_W = 595.28;
@@ -771,7 +772,7 @@ function renderClassReport(
     {
       label: "ผู้เข้าสอบ (ยืนยันแล้ว)",
       value: `${count} คน`,
-      sub: report.classroom || "ทุกห้อง",
+      sub: report.classroom ? formatExamClassroom(report.classroom) : "ทุกห้อง",
       accent: COLORS.navy,
     },
     {
