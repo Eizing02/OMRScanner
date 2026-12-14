@@ -9,6 +9,7 @@ export function previewDimension(elapsed: number) {
 export function startCameraLoop(
   video: HTMLVideoElement,
   process: (frame: HTMLCanvasElement, now: number) => Promise<void>,
+  checkingRemoval: () => boolean = () => false,
 ) {
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -41,7 +42,8 @@ export function startCameraLoop(
       document.hidden ||
       !ctx ||
       !video.videoWidth ||
-      now - last < detectionCadence(duration)
+      // A long QR/warp task must not delay the three removal observations.
+      now - last < (checkingRemoval() ? 50 : detectionCadence(duration))
     )
       return;
     pending = true;

@@ -115,7 +115,32 @@ test("manual corners remain operable but QR-less photos cannot advance to scorin
 test("camera capture works and media tracks stop after capture", async ({
   page,
 }) => {
+  // Chrome's built-in fake track can end before the first capture on Windows.
+  // Keep the default path; allow a deterministic synthetic MediaStream for that host.
+  if (process.env.SCAN_CANVAS_TRACK === "1") {
+    await page.addInitScript(() => {
+      const source = document.createElement("canvas");
+      source.width = 900;
+      source.height = 1273;
+      const ctx = source.getContext("2d")!;
+      Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
+        value: async () => {
+          ctx.fillStyle = "white";
+          ctx.fillRect(0, 0, 900, 1273);
+          const stream = source.captureStream(20);
+          const tick = setInterval(() => {
+            if (!stream.active) clearInterval(tick);
+            else ctx.fillRect(0, 0, 1, 1);
+          }, 50);
+          return stream;
+        },
+      });
+    });
+  }
   await page.goto("/scan");
+  await page
+    .getByRole("combobox", { name: "โหมด", exact: true })
+    .selectOption("one", { timeout: 10000 });
   await page.getByRole("button", { name: "เปิดกล้อง", exact: true }).click();
   await expect(page.locator("video")).toBeVisible();
   await page.waitForFunction(() => {

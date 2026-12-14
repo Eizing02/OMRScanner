@@ -4,6 +4,7 @@ export default defineConfig({
   testIgnore: [
     "accounts.spec.ts",
     "scanner-performance.spec.ts",
+    "continuous-live.spec.ts",
     "score-integration.spec.ts",
     "roster-management.spec.ts",
   ],

@@ -1,6 +1,7 @@
 "use client";
 /* eslint-disable @next/next/no-img-element -- Locally captured images. */
 import { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import Link from "next/link";
 import {
   Camera,
@@ -145,6 +146,7 @@ export function Scanner({ examId }: { examId?: string }) {
   const [queueView, setQueueView] = useState<
     Pick<QueuedScan<LockedScanTemplate>, "id" | "state" | "message">[]
   >([]);
+  const [savedReceipts, setSavedReceipts] = useState<ScanReceipt[]>([]);
   const [savedCount, setSavedCount] = useState(0);
   const [waitingForNextPaper, setWaitingForNextPaper] = useState(false);
   const queueSending = useRef(false);
@@ -166,6 +168,7 @@ export function Scanner({ examId }: { examId?: string }) {
     epoch = useRef(0),
     mounted = useRef(true);
   const fired = useRef(false),
+    qualityAttempts = useRef(0),
     triedStillForPaper = useRef(false),
     nextQualityCheck = useRef(0);
   const [capturing, setCapturing] = useState(false);
@@ -230,12 +233,18 @@ export function Scanner({ examId }: { examId?: string }) {
           queue.current.shift();
           setSavedCount((v) => v + receipts.length);
           setReceipt(receipts);
+          setSavedReceipts((old) => [...receipts, ...old]);
           paintQueue();
         } catch (error) {
           if (!mounted.current || !isCurrentWorkspace()) return;
           job.state = "failed";
-          job.message =
-            error instanceof Error ? error.message : "ส่งภาพไม่สำเร็จ";
+          job.message = controller.signal.aborted
+            ? "ส่งภาพนานเกินไป ภาพยังอยู่ในคิว"
+            : error instanceof TypeError
+              ? "ส่งภาพไม่ได้ ตรวจอินเทอร์เน็ตแล้วลองอีกครั้ง"
+              : error instanceof Error
+                ? error.message
+                : "ส่งภาพไม่สำเร็จ";
           paintQueue();
           break;
         } finally {
@@ -309,16 +318,31 @@ export function Scanner({ examId }: { examId?: string }) {
     queue.current.push(job);
     if (originalBlob) original.width = original.height = 0;
     paperRearm.current.captured();
-    setWaitingForNextPaper(true);
-    quadTracker.current.reset();
-    setLiveLocks([false, false, false, false]);
-    setLiveCorners([null, null, null, null]);
-    stable.current = 0;
-    setProgress(0);
-    setStatus("ready");
-    setCaptureHint("รับภาพแล้ว · ยกใบเดิมออกเพื่อสแกนต่อ");
-    schedulePreparation(job);
-    playCaptureFeedback();
+    // Commit the acceptance message before JPEG work and optional audio start.
+    flushSync(() => {
+      setCapturing(false);
+      setWaitingForNextPaper(true);
+      quadTracker.current.reset();
+      setLiveLocks([false, false, false, false]);
+      setLiveCorners([null, null, null, null]);
+      stable.current = 0;
+      setProgress(0);
+      setStatus("ready");
+      setCaptureHint("รับภาพแล้ว เปลี่ยนใบได้");
+      schedulePreparation(job);
+    });
+    // Initializing audio can block the first status paint on a cold camera.
+    const capturedEpoch = epoch.current;
+    requestAnimationFrame(() =>
+      window.setTimeout(() => {
+        if (
+          mounted.current &&
+          epoch.current === capturedEpoch &&
+          !document.hidden
+        )
+          playCaptureFeedback();
+      }, 0),
+    );
     return true;
   }
   function readyForNextPaper() {
@@ -330,6 +354,7 @@ export function Scanner({ examId }: { examId?: string }) {
     )
       return;
     paperRearm.current.reset();
+    qualityAttempts.current = 0;
     triedStillForPaper.current = false;
     nextQualityCheck.current = 0;
     setWaitingForNextPaper(false);
@@ -782,14 +807,17 @@ export function Scanner({ examId }: { examId?: string }) {
   }
   async function instantFiducialCapture(
     v: HTMLVideoElement,
-    markerQuad: Quad,
+    markerQuad: Quad | null,
     cameraEpoch: number,
+    manual = false,
   ) {
     if (
       fired.current ||
       !mounted.current ||
       cameraEpoch !== epoch.current ||
-      Date.now() < nextQualityCheck.current
+      (!manual &&
+        (Date.now() < nextQualityCheck.current ||
+          (continuousRef.current && qualityAttempts.current >= 3)))
     )
       return;
     if (
@@ -799,17 +827,38 @@ export function Scanner({ examId }: { examId?: string }) {
         queue.current.some((j) => j.state === "failed"))
     )
       return;
+    if (continuousRef.current && !manual) qualityAttempts.current++;
     fired.current = true;
-    const videoCanvas = document.createElement("canvas");
+    setCapturing(true);
+    let videoCanvas = document.createElement("canvas");
+    let nativeBlob: Blob | undefined;
     let processed: HTMLCanvasElement | null = null;
     let still: Awaited<ReturnType<typeof retryFiducialStill>> = null;
     let committed = false;
     try {
-      videoCanvas.width = v.videoWidth;
-      videoCanvas.height = v.videoHeight;
-      const fctx = videoCanvas.getContext("2d");
-      if (!fctx) throw new Error("อ่านภาพจากกล้องไม่ได้");
-      fctx.drawImage(v, 0, 0);
+      if (manual) {
+        const frame = await captureCameraFrame(
+          v,
+          stream.current?.getVideoTracks()[0],
+        );
+        videoCanvas = frame.canvas;
+        nativeBlob = frame.originalBlob;
+        if (!mounted.current || cameraEpoch !== epoch.current) return;
+      } else {
+        videoCanvas.width = v.videoWidth;
+        videoCanvas.height = v.videoHeight;
+        const fctx = videoCanvas.getContext("2d");
+        if (!fctx) throw new Error("อ่านภาพจากกล้องไม่ได้");
+        fctx.drawImage(v, 0, 0);
+      }
+      // Lock and grade the same frozen frame, including a native photo with a different crop.
+      if (continuousRef.current) {
+        const raster = sampleFiducialRaster(videoCanvas);
+        markerQuad = raster
+          ? detectLiveFiducialsFast(raster, singleRef.current).quad
+          : null;
+      }
+      if (!markerQuad) throw new Error("จัดจุดดำให้ครบ 4 มุม แล้วถ่ายใหม่");
 
       // Step 1 & 2: Flatten from 4 corner fiducials and read/orient QR (auto-rotates 180° if upside down).
       let singleMode = singleRef.current;
@@ -836,7 +885,7 @@ export function Scanner({ examId }: { examId?: string }) {
       if (!qrRead.token) {
         nextQualityCheck.current = Date.now() + 140;
         setStatus("unstable");
-        setCaptureHint("ล็อกครบ 4 มุม ✓ · ขยับเลี่ยงแสงสะท้อนที่ QR มุมขวาบน");
+        setCaptureHint("อ่าน QR ไม่ได้ ขยับเลี่ยงแสงสะท้อน");
         return;
       }
 
@@ -888,16 +937,19 @@ export function Scanner({ examId }: { examId?: string }) {
           targetW,
           targetH,
         ) ?? assessCanvasPaperQuality(processed, locked, singleMode);
-      if (quality && !triedStillForPaper.current) {
+      if (quality && !manual && !triedStillForPaper.current) {
         triedStillForPaper.current = true;
-        setCapturing(true);
         still = await retryFiducialStill(
           locked,
           { width: targetW, height: targetH, single: singleMode },
           cameraEpoch,
         );
       }
-      if (!mounted.current || cameraEpoch !== epoch.current || !autoRef.current)
+      if (
+        !mounted.current ||
+        cameraEpoch !== epoch.current ||
+        (!manual && !autoRef.current)
+      )
         return;
       if (quality && !still) {
         nextQualityCheck.current = Date.now() + 140;
@@ -915,7 +967,7 @@ export function Scanner({ examId }: { examId?: string }) {
           rectified,
           locked,
           singleMode,
-          still?.originalBlob,
+          still?.originalBlob ?? nativeBlob,
         );
       } else {
         committed = true;
@@ -934,6 +986,19 @@ export function Scanner({ examId }: { examId?: string }) {
       if (msg.includes("ชุดสอบที่เปิด") || msg.includes("ฐานข้อมูล"))
         setError(msg);
     } finally {
+      if (
+        !committed &&
+        cameraEpoch === epoch.current &&
+        mounted.current &&
+        continuousRef.current &&
+        (manual || qualityAttempts.current >= 3)
+      ) {
+        setStatus("unstable");
+        setCaptureHint((previous) =>
+          previous.includes("ถ่ายใหม่") ? previous : previous + " · กดถ่ายใหม่",
+        );
+        nextQualityCheck.current = Date.now() + 1800;
+      }
       if (!committed || still) {
         videoCanvas.width = videoCanvas.height = 0;
         if (processed) processed.width = processed.height = 0;
@@ -951,6 +1016,8 @@ export function Scanner({ examId }: { examId?: string }) {
   async function capture(automatic = false) {
     const v = video.current;
     if (!v?.videoWidth || fired.current) return;
+    if (!automatic && continuousRef.current)
+      return instantFiducialCapture(v, null, epoch.current, true);
     if (
       automatic &&
       continuousRef.current &&
@@ -1121,6 +1188,7 @@ export function Scanner({ examId }: { examId?: string }) {
     setReceipt([]);
     scanRequest.current = null;
     fired.current = false;
+    qualityAttempts.current = 0;
     triedStillForPaper.current = false;
     nextQualityCheck.current = 0;
     setProgress(0);
@@ -1239,15 +1307,22 @@ export function Scanner({ examId }: { examId?: string }) {
 
             // Paper removal re-arming: requires markers absent across 3 frames.
             const paperPresent = fiducials.count > 0;
-            if (!paperPresent) triedStillForPaper.current = false;
+            if (!paperPresent) {
+              triedStillForPaper.current = false;
+              qualityAttempts.current = 0;
+            }
             const wasWaiting =
               continuousRef.current && paperRearm.current.blocked;
             if (wasWaiting && !paperRearm.current.observe(paperPresent)) {
               setStatus("ready");
-              setCaptureHint("รับภาพแล้ว · ยกใบเดิมออกเพื่อสแกนต่อ");
+              setCaptureHint("รับภาพแล้ว เปลี่ยนใบได้");
               return;
             }
-            if (wasWaiting) setWaitingForNextPaper(false);
+            if (wasWaiting) {
+              setWaitingForNextPaper(false);
+              nextQualityCheck.current = 0;
+              setCaptureHint("วางใบถัดไปให้เห็นจุดดำครบ 4 มุม");
+            }
 
             setLiveLocks(fiducials.locked);
             setLiveCorners(fiducials.corners);
@@ -1270,8 +1345,9 @@ export function Scanner({ examId }: { examId?: string }) {
             // Primary ZipGrade-style Instant Lock: 4 fiducials -> flatten -> QR -> capture!
             if (fiducials.quad) {
               if (!autoRef.current) {
-                setStatus("ready");
-                setCaptureHint("ล็อกจุดดำครบ 4 มุม ✓ · กดปุ่มถ่ายภาพได้");
+                setStatus("searching");
+                if (Date.now() >= nextQualityCheck.current)
+                  setCaptureHint("เห็นครบ 4 มุม กดถ่ายเพื่อตรวจความชัด");
                 return;
               }
               await instantFiducialCapture(v, fiducials.quad, cameraEpoch);
@@ -1345,6 +1421,7 @@ export function Scanner({ examId }: { examId?: string }) {
             setStatus("searching");
           }
         },
+        () => continuousRef.current && paperRearm.current.blocked,
       );
     } catch (e) {
       stop();
@@ -1486,6 +1563,7 @@ export function Scanner({ examId }: { examId?: string }) {
         throw new Error(body.error?.messageTh ?? "ตรวจคำตอบไม่สำเร็จ");
       }
       setReceipt(body.data);
+      setSavedReceipts((old) => [...body.data, ...old]);
       setSavedCount((n) => n + body.data.length);
       // Retain the rectified preview only after the server stored evidence
       // and scores. Failed submissions keep the original locally for recovery.
@@ -1553,12 +1631,15 @@ export function Scanner({ examId }: { examId?: string }) {
     cropUrl = useCanvasUrl(crop);
   const queueFailed = queueView.some((job) => job.state === "failed");
   const queueFull = queueView.length >= SCAN_QUEUE_LIMIT;
+  const failures = queueView.filter((job) => job.state === "failed").length;
   const liveHint = capturing
     ? "กำลังจับภาพ…"
     : continuous && queueFailed
       ? "พักรับภาพ · แก้รายการที่ส่งไม่สำเร็จ"
       : continuous && queueFull
-        ? "คิวเต็ม · รอบันทึกภาพ"
+        ? waitingForNextPaper
+          ? "รับภาพแล้ว คิวเต็ม รอก่อนวางใบใหม่"
+          : "คิวเต็ม รอก่อนวางใบใหม่"
         : captureHint;
   const liveViewfinder = fiducialTargetZones(
     dimensions.width,
@@ -1605,12 +1686,14 @@ export function Scanner({ examId }: { examId?: string }) {
           )}
         </div>
         <label>
-          <span className="sr-only">รูปแบบกระดาษ</span>
+          กระดาษ
           <select
             aria-label="รูปแบบกระดาษ"
             value={single ? "single" : "a4"}
             disabled={
               busy ||
+              capturing ||
+              waitingForNextPaper ||
               Boolean(crop) ||
               template?.layout_json.paperMode === "full"
             }
@@ -1626,44 +1709,85 @@ export function Scanner({ examId }: { examId?: string }) {
               setStatus("searching");
             }}
           >
-            <option value="a4">A4 แนวนอนทั้งแผ่น</option>
+            <option value="a4">A4 แนวนอน</option>
             <option value="single">
               {template && isPortraitA4Template(template.layout_json)
-                ? "A4 แนวตั้งเต็มแผ่น"
-                : "ใบแนวตั้ง · ครึ่ง A4 หรือเต็ม A4"}
+                ? "A4 แนวตั้ง"
+                : "แนวตั้ง"}
             </option>
           </select>
         </label>
-        <label className="scan-continuous-toggle">
-          <input
-            type="checkbox"
-            checked={continuous}
+        <label>
+          โหมด
+          <select
+            aria-label="โหมด"
+            value={continuous ? "batch" : "one"}
             disabled={Boolean(source) || capturing || queueView.length > 0}
             onChange={(e) => {
-              setContinuous(e.target.checked);
-              continuousRef.current = e.target.checked;
+              const batch = e.target.value === "batch";
+              setContinuous(batch);
+              continuousRef.current = batch;
               paperRearm.current.reset();
+              qualityAttempts.current = 0;
+              triedStillForPaper.current = false;
               setWaitingForNextPaper(false);
+              setCaptureHint("วางจุดดำทั้ง 4 มุมให้อยู่ในกรอบมุมจอ");
             }}
-          />
-          สแกนต่อเนื่อง
+          >
+            <option value="batch">ต่อเนื่อง</option>
+            <option value="one">ทีละใบ</option>
+          </select>
+        </label>
+        <label>
+          วิธีถ่าย
+          <select
+            aria-label="วิธีถ่าย"
+            value={auto ? "auto" : "press"}
+            disabled={Boolean(source) || capturing}
+            onChange={(e) => {
+              const enabled = e.target.value === "auto";
+              setAuto(enabled);
+              autoRef.current = enabled;
+              stable.current = 0;
+              setProgress(0);
+              try {
+                localStorage.setItem("sas-camera-auto", String(enabled));
+              } catch {
+                /* Optional preference. */
+              }
+            }}
+          >
+            <option value="auto">อัตโนมัติ</option>
+            <option value="press">กดถ่าย</option>
+          </select>
         </label>
       </div>
       {error && <Notice tone="error">{error}</Notice>}
       <section className="camera-stage">
         <div className="camera-topbar">
-          <span>
-            <ScanLine size={18} />
-            {receipt.length && !live
-              ? "บันทึกผลแล้ว"
-              : crop
-                ? "ตรวจความชัดของภาพ"
-                : source
-                  ? template
-                    ? "ปรับมุมกระดาษ"
-                    : "อ่าน QR จากภาพ"
-                  : "เล็งจุดดำ 4 มุม → อ่าน QR → ตรวจคำตอบ"}
-          </span>
+          {live ? (
+            <div
+              className={`camera-status camera-${queueFailed || queueFull ? "unstable" : status}`}
+              role="status"
+              aria-atomic="true"
+            >
+              <span aria-hidden="true" />
+              {liveHint}
+            </div>
+          ) : (
+            <span>
+              <ScanLine size={18} />
+              {receipt.length && !live
+                ? "บันทึกผลแล้ว"
+                : crop
+                  ? "ตรวจความชัดของภาพ"
+                  : source
+                    ? template
+                      ? "ปรับมุมกระดาษ"
+                      : "อ่าน QR จากภาพ"
+                    : "เล็งจุดดำ 4 มุม → อ่าน QR → ตรวจคำตอบ"}
+            </span>
+          )}
           {busy && source && <ProcessingTime />}
           <button
             className="icon-button"
@@ -1909,21 +2033,6 @@ export function Scanner({ examId }: { examId?: string }) {
                 </button>
               ))}
           </div>
-          {live && (
-            <div className={`camera-status camera-${status}`} role="status">
-              <span aria-hidden="true" />
-              {liveHint}
-            </div>
-          )}
-          {live && continuous && waitingForNextPaper && (
-            <button
-              className="btn btn-camera-primary camera-next-paper"
-              disabled={capturing || queueFull || queueFailed}
-              onClick={readyForNextPaper}
-            >
-              รับใบถัดไป <ArrowRight size={16} />
-            </button>
-          )}
         </div>
         {source && !crop && (
           <p className="corner-help" id="corner-help">
@@ -2004,7 +2113,7 @@ export function Scanner({ examId }: { examId?: string }) {
                   aria-label="เลือกภาพกระดาษคำตอบ"
                   type="file"
                   accept="image/png,image/jpeg"
-                  disabled={busy || readOnly}
+                  disabled={busy || readOnly || queueView.length > 0}
                   onChange={(e) => {
                     void upload(e.target.files?.[0]);
                     e.target.value = "";
@@ -2013,42 +2122,73 @@ export function Scanner({ examId }: { examId?: string }) {
               </label>
               <button
                 className="shutter"
-                disabled={busy || capturing || readOnly}
+                disabled={
+                  busy ||
+                  capturing ||
+                  readOnly ||
+                  (live &&
+                    continuous &&
+                    (queueFull || queueFailed || waitingForNextPaper))
+                }
                 onClick={live ? () => void capture() : start}
                 aria-label={live ? "ถ่ายภาพกระดาษ" : "เปิดกล้อง"}
               >
                 {busy ? <span className="spinner" /> : <Camera size={28} />}
               </button>
-              <button
-                className="camera-toggle"
-                aria-pressed={auto}
-                disabled={!live}
-                onClick={() => {
-                  const enabled = !auto;
-                  setAuto(enabled);
-                  autoRef.current = enabled;
-                  stable.current = 0;
-                  setProgress(0);
-                  try {
-                    localStorage.setItem("sas-camera-auto", String(enabled));
-                  } catch {
-                    /* Optional preference. */
-                  }
-                }}
-              >
-                <ScanLine size={23} />
-                <span>{auto ? "อัตโนมัติ" : "ถ่ายด้วยมือ"}</span>
-              </button>
+              {live && continuous && waitingForNextPaper ? (
+                <button
+                  type="button"
+                  className="camera-toggle camera-next-paper"
+                  disabled={capturing || queueFull || queueFailed}
+                  onClick={readyForNextPaper}
+                >
+                  <ArrowRight size={22} />
+                  เปลี่ยนใบแล้ว
+                </button>
+              ) : (
+                <span className="camera-toggle" aria-hidden="true">
+                  <ScanLine size={22} />
+                  {!live ? "เปิดกล้อง" : auto ? "เล็ง 4 มุม" : "กดถ่าย"}
+                </span>
+              )}
             </>
           )}
         </div>
       </section>
-      {(queueView.length > 0 || savedCount > 0) && (
-        <div className="scan-batch-status" aria-live="polite">
-          <span>
-            บันทึกแล้ว {savedCount} ใบ
-            {queueView.length > 0 ? ` · รอบันทึก ${queueView.length} ภาพ` : ""}
-          </span>
+      {((live && continuous) || queueView.length > 0 || savedCount > 0) && (
+        <div className="scan-batch-status">
+          <details>
+            <summary>
+              <span aria-live="polite" aria-atomic="true">
+                บันทึกแล้ว {savedCount} · รอ {queueView.length - failures} ·
+                ต้องส่งซ้ำ {failures}
+              </span>
+            </summary>
+            <ol>
+              {queueView.map((job, i) => (
+                <li key={job.id}>
+                  ภาพที่ {i + 1} ในคิว ·{" "}
+                  {
+                    {
+                      preparing: "กำลังเตรียมภาพ",
+                      waiting: "รอส่ง",
+                      sending: "กำลังส่ง",
+                      failed: "ต้องส่งซ้ำ",
+                    }[job.state]
+                  }
+                </li>
+              ))}
+              {savedReceipts.map((r) => (
+                <li key={r.id}>
+                  {r.studentCode || "รอตรวจรหัส"} · {r.name || "รอตรวจชื่อ"} ·{" "}
+                  {r.score}/{r.maxScore} รอตรวจ
+                </li>
+              ))}
+            </ol>
+            {!savedReceipts.length &&
+              !queueView.length &&
+              "ยังไม่มีภาพในรอบนี้"}
+          </details>
           {queueView[0]?.state === "failed" && (
             <div className="scan-batch-recovery">
               <span role="alert">{queueView[0].message}</span>
